@@ -1,0 +1,23 @@
+# 运行时与本地数据（不入库）
+.runtime/
+.zcode/
+data/
+downloads/
+*.db
+*.db-wal
+*.db-shm
+
+# 敏感配置
+.env
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# 临时文件
+_tmp*
+*.log
+.DS_Store
+Thumbs.db

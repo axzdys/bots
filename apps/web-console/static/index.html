@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>统一机器人套件 · 本地联调控制台</title>
+<link rel="stylesheet" href="style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🤖</text></svg>">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="logo">🤖</span>
+    <div>
+      <div class="title">统一机器人套件 · 本地联调控制台</div>
+      <div class="subtitle">微信 × Telegram × 飞书 ｜ 仿真模式，无需真实 Token</div>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <span class="badge badge-green" id="env-badge">● 仿真环境</span>
+    <div class="dropdown">
+      <button class="btn btn-ghost" id="scheduler-btn">⏱ 定时任务</button>
+      <div class="dropdown-menu" id="scheduler-menu"></div>
+    </div>
+  </div>
+</header>
+
+<div class="layout">
+  <aside class="sidebar" id="sidebar"></aside>
+  <main class="main" id="main"></main>
+</div>
+
+<div id="toast-holder"></div>
+<div id="modal-holder"></div>
+<script src="app.js"></script>
+</body>
+</html>
