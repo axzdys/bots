@@ -73,6 +73,8 @@ class Runtime:
     feishu_channel: object = None
     feishu_state: object = None
     bitable_error: str = ""
+    telegram_channel: object = None
+    telegram_state: object = None
     cfg: dict = field(default_factory=dict)
 
 
@@ -170,6 +172,25 @@ def build_runtime(db_path: str | None = None, cfg: dict | None = None) -> Runtim
         )
         feishu_channel.start()
 
+    # ---------------------------------------------------------------- Telegram 真实通道
+    # 只有 TELEGRAM_MODE=botapi 才启动。默认 simulate 时不碰网络，
+    # 保证离线环境（含 CI/测试）不会因为外部服务连不上而卡住。
+    telegram_channel = None
+    telegram_state = None
+    if env_str("TELEGRAM_MODE", "simulate").lower() == "botapi":
+        from bots.telegram.tg_channel import TgChannelState, TgRealChannel
+
+        telegram_state = TgChannelState()
+        # token 优先级：allbot 专用 token > 平台通用 token
+        tg_token = env_str("TELEGRAM_ALLBOT_TOKEN") or env_str("TELEGRAM_BOT_TOKEN")
+        telegram_channel = TgRealChannel(
+            token=tg_token,
+            allbot_getter=lambda: allbots.get("telegram"),
+            state=telegram_state,
+            api_base=env_str("TELEGRAM_API_BASE") or None,
+        )
+        telegram_channel.start()
+
     # 演示 RSS 源（离线可抓取）
     rss.register_mock_feed("https://example.com/ops-feed.xml", DEMO_MOCK_FEED)
 
@@ -199,7 +220,8 @@ def build_runtime(db_path: str | None = None, cfg: dict | None = None) -> Runtim
                    relay_queue=relay.queue, bitable=feishu_bitable, cfg=cfg,
                    registry=registry, dispatcher=dispatcher, allbots=allbots,
                    feishu_channel=feishu_channel, feishu_state=feishu_state,
-                   bitable_error=bitable_error)
+                   bitable_error=bitable_error,
+                   telegram_channel=telegram_channel, telegram_state=telegram_state)
 
 
 def _default_modules() -> dict:

@@ -400,6 +400,83 @@ class ConsoleApp:
         return tuple(sig)
 
     # ------------------------------------------------ 机器人
+    def api_telegram_connection(self):
+        """Telegram 通道状态。
+
+        和飞书诊断同样的思路：把「为什么连不上」说清楚，别只回一句失败。
+        状态区分：
+        - simulate        本地模拟模式，没接真实 TG
+        - no_token        开了 botapi 但没填 token
+        - network_blocked 连不上 api.telegram.org（国内最常见）
+        - conflict        409，token 被别处占用（多开或残留 webhook）
+        - connected       正常轮询中
+        """
+        state = self.rt.telegram_state
+        mode = env_str("TELEGRAM_MODE", "simulate").lower()
+        token = env_str("TELEGRAM_ALLBOT_TOKEN") or env_str("TELEGRAM_BOT_TOKEN")
+        api_base = env_str("TELEGRAM_API_BASE") or ""
+
+        info = {
+            "mode": mode,
+            "token_set": bool(token),
+            "api_base": api_base or "https://api.telegram.org（默认）",
+            "started": bool(state and state.started),
+            "connected": bool(state and state.connected),
+            "polling": bool(state and state.polling),
+            "error": (state.error if state else ""),
+            "received": state.received if state else 0,
+            "sent": state.sent if state else 0,
+            "bot_name": state.bot_name if state else "",
+            "bot_username": state.bot_username if state else "",
+            "offset": state.offset if state else 0,
+            "last_event_at": state.last_event_at if state else None,
+            "log": state.log if state else [],
+            "level": "ok",
+            "text": "",
+        }
+
+        if mode != "botapi":
+            info["level"] = "warn"
+            info["text"] = ("当前是本地模拟模式，没有连接 Telegram。"
+                            "要接真实 TG 请把「接入方式」改成 botapi 并重启。")
+        elif not token:
+            info["level"] = "error"
+            info["text"] = "没填 bot token。请在 .env 填 TELEGRAM_ALLBOT_TOKEN（或 TELEGRAM_BOT_TOKEN）"
+        elif info["connected"] and info["polling"]:
+            info["level"] = "ok"
+            info["text"] = f"长轮询运行中，机器人 @{info['bot_username']} 在线"
+        elif "409" in info["error"]:
+            info["level"] = "error"
+            info["text"] = ("409 冲突：该 token 已被另一个消费者占用。"
+                            "检查是否重复启动，或在 BotFather/接口里取消 webhook。")
+        elif not info["started"]:
+            info["level"] = "error"
+            info["text"] = f"通道未启动：{info['error'] or '未知原因'}"
+        else:
+            info["level"] = "warn"
+            info["text"] = f"连接异常：{info['error'] or '等待 Telegram 响应'}"
+        return info
+
+    def api_telegram_test(self):
+        """真实调一次 getMe 验证 token 与网络。
+
+        这个接口能区分两件用户最容易混淆的事：
+        网络不通（连不上 api.telegram.org）和 token 无效（401）。
+        """
+        from bots.telegram.tg_channel import check_network, check_token
+
+        token = env_str("TELEGRAM_ALLBOT_TOKEN") or env_str("TELEGRAM_BOT_TOKEN")
+        api_base = env_str("TELEGRAM_API_BASE") or None
+
+        net = check_network(api_base)
+        result = check_token(token, api_base=api_base)
+        result["network_ok"] = net["ok"]
+        result["network_text"] = net["text"]
+        if not net["ok"]:
+            result["level"] = "error"
+            result["text"] = f"{net['text']}（token 尚未验证）"
+        return result
+
     def api_feishu_connection(self):
         """飞书通道连接状态。
 
@@ -1132,6 +1209,10 @@ class ConsoleApp:
                 return self.api_bots()
             if path == "/api/allbots":
                 return self.api_allbots()
+            if path == "/api/telegram/connection":
+                return self.api_telegram_connection()
+            if path == "/api/telegram/test":
+                return self.api_telegram_test()
             if path == "/api/feishu/connection":
                 return self.api_feishu_connection()
             if path == "/api/feishu/bitable":

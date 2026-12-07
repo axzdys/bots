@@ -281,6 +281,58 @@
 - [x] 回归 **185/185 通过**（新增 `tests/test_platform_adapt.py` 31 个专项用例）
 - [x] 实测 10 个 TG 机器人的命令解析、键盘结构、回调链路；实测 12 个微信机器人的口语化输入
 
+## 22. Telegram 真实通道（第十六轮）✅
+
+**新增**
+- [x] `bots/telegram/tg_channel.py` — 长轮询通道，纯标准库 urllib，零依赖
+- [x] `tests/test_tg_channel.py` — 22 个专项用例
+- [x] `/api/telegram/connection`（状态）+ `/api/telegram/test`（真实调 getMe）
+- [x] `.env.example` 补 `TELEGRAM_ALLBOT_TOKEN` / `TELEGRAM_API_BASE`
+
+**选型：长轮询而非 Webhook**
+| 方式 | 要求 | 延迟 |
+|---|---|---|
+| Webhook | 公网 IP + 有效 HTTPS 证书，端口限 443/80/88/8443 | 实时 |
+| 长轮询 | 只要能出网 | 1~2 秒 |
+
+本项目跑在个人机器/内网，没有公网入口。用长轮询 = 不要入网、不要备案、不要证书。
+代价是 1~2 秒延迟 + **单 token 单消费者**（多开会 409）。
+
+**不引入 requests/httpx**：Bot API 就是 HTTPS+JSON，urllib 够用。项目零依赖原则。
+
+**必须处理的协议细节**
+- [x] **offset 推进**：`offset = update_id + 1` 是 TG 的 ACK。不推进会导致同一条
+      消息被反复处理（用户看到机器人回两遍）。这条写成了测试。
+- [x] **answerCallbackQuery 必答**：不发的话客户端按钮一直转圈。即使没人认这个
+      action，也要先关掉 loading。
+- [x] **409 / 401 / 429 分开处理**：409=多开或残留 webhook（终止循环并说明），
+      401=token 失效（终止），429=限流（读 retry_after 退避后继续）
+- [x] **超时不是错误**：长轮询等不到消息会 timeout，属正常，不能当故障上报
+- [x] **4096 分段**，只有末段挂键盘（否则每片都带一份按钮）
+- [x] **默认不设 parse_mode**：TG 的 MarkdownV2 对 `* _ [ ] ( )` 全敏感，
+      漏转义就整条 400。宁可少粗体，不要发不出去
+
+**实测抓到的真问题**
+- [x] 轮询循环里 `_call` 没有兜底：api_call 内部虽已捕获绝大多数异常，但万一
+      有未预期的（序列化/编码/库 bug），**线程会静默死掉**——机器人不响应，
+      界面上什么都看不到。这是最难排查的故障。已加 try/except + 退避，
+      并补了 `test_unexpected_exception_does_not_kill_thread`。
+- [x] 测试自身的问题：`test_offset_advances` 一开始在 `_run()` 前就置停止位，
+      循环一次没跑。改为用函数式桩，在第二轮确认 offset 后停止。
+
+**环境限制（重要，需用户自测）**
+在本执行环境里 `api.telegram.org` **连不上**：`Tunnel connection failed: 502`。
+（同环境 api.github.com 通、google/telegram 不通，属代理策略限制。）
+
+所以代码支持 `TELEGRAM_API_BASE` 指向自建反代。**明确不推荐公共第三方反代**：
+那等于把 bot token 交给对方，对方可冒充机器人并读取全部消息。
+
+**验证**
+- [x] 回归 **330/330 通过**（原 308 + 新增 22）
+- [x] 无 token：`start()` 返回 False 并给出原因，控制台照常启动
+- [x] simulate 模式完全不碰网络（离线/CI 不会卡住）
+- [x] 假 token 实测：能区分「网络不通」与「token 无效」
+
 ## 21. 提交前密钥拦截（第十五轮）✅
 
 **背景**：仓库 `axzdys/bots` 原为公开仓库，20 天无人关注（fork/star/watcher 均为 0）。

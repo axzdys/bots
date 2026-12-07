@@ -13,7 +13,7 @@
     python start.py --fresh        # 首次运行（重建演示数据）
     # 打开 http://127.0.0.1:8765
 
-全量测试（308 用例）
+全量测试（330 用例）
     python run_all_tests.py
 ```
 
@@ -32,7 +32,7 @@
 ```
 bot/
 ├── start.py                    # 一键启动：灌演示数据 + Web 控制台
-├── run_all_tests.py            # 全量测试运行器（308 用例）
+├── run_all_tests.py            # 全量测试运行器（330 用例）
 ├── bootstrap.py                # sys.path 引导 + .env 加载
 ├── runtime_context.py          # 统一运行时上下文（DB/总线/30 机器人/调度器）
 ├── seed.py                     # 演示数据灌入（幂等）
@@ -73,7 +73,8 @@ bot/
 │   │   ├── wx_recipe_book.py       # 菜谱收录/食材搜索/随机推荐
 │   │   ├── wx_base.py              # ★ 微信机器人基类（口语归一化/列表折叠）
 │   │   └── wx_ui.py                # ★ 微信口语化解析（金额/时间/礼貌壳）
-│   ├── telegram/               # ★ Telegram 10 机器人（受限转发/资源/效率）
+│   ├── telegram/               # ★ Telegram 10 机器人
+│   │   ├── tg_channel.py          # ★ 真实通道（长轮询，纯 urllib 零依赖）
 │   │   ├── tg_restricted_relay.py  # 受限频道与导出包批量转发器
 │   │   ├── tg_omni_collector.py    # 链接/文章/文件收集入库
 │   │   ├── tg_deep_search.py       # /s FTS5 全文检索 + 标签过滤
@@ -113,7 +114,7 @@ bot/
 │   ├── make_sample_export.py   # 生成测试导出包（含缺失文件样本）
 │   └── export_package/         # result.json + files/（3 个故意缺失）
 │
-├── tests/                      # 308 个自动化用例（unittest）
+├── tests/                      # 330 个自动化用例（unittest）
 │   ├── test_core_db.py / test_core_crypto.py / test_core_queue.py
 │   ├── test_export_parser.py / test_telegram_bots.py
 │   ├── test_feishu_bots.py / test_wechat_bots.py / test_web_api.py
@@ -546,16 +547,87 @@ Web 控制台「📦 导出包预览」「🚚 转发队列」两个面板可视
 
 ## 7. 接入真实通道的步骤
 
-### 7.1 Telegram（Bot API）
-1. @BotFather 创建 Bot，取得 `TELEGRAM_BOT_TOKEN` 写入 `.env`；
-2. `TELEGRAM_MODE=botapi`；
-3. 实现 `bots/telegram/telegram_channel.py`：用 `requests`/`httpx` 长轮询
-   `getUpdates`，把更新包成 `core.bus.Incoming`，把 `Outbound` 通过
-   `sendMessage`/`sendPhoto`/`sendDocument` 发送；`tg_restricted_relay` 的
-   `queue.sender` 换成真实 API 调用（收到 429 时抛
-   `core.queue.FloodWait(retry_after)` 即可复用全部退避逻辑）；
-4. 受限频道内容需用户侧导出包（Telegram Desktop）或 MTProto 客户端库
-   （如 Telethon）拉取，本套件的解析/筛选/队列层与传输层完全解耦。
+### 7.1 Telegram（Bot API）—— 已实现，长轮询
+
+代码在 `bots/telegram/tg_channel.py`，**纯标准库 urllib，零第三方依赖**。
+
+**为什么用长轮询而不是 Webhook**
+
+| 方式 | 要求 | 延迟 |
+|---|---|---|
+| Webhook | **公网 IP + 有效 HTTPS 证书**，端口仅限 443/80/88/8443 | 实时 |
+| 长轮询 | 只要能出网 | 1~2 秒 |
+
+本项目跑在个人电脑/内网服务器，没有公网入口，也不该为此申请域名和证书。
+所以选长轮询：**不需要入网、不需要备案、不需要 SSL**。
+
+**Step 1 · 拿 token**
+
+Telegram 里找 `@BotFather` → `/newbot` → 拿到形如 `123456789:AAH...` 的 token。
+
+**Step 2 · 写配置**
+
+```env
+TELEGRAM_MODE=botapi
+TELEGRAM_ALLBOT_TOKEN=123456789:AAH...
+```
+
+**Step 3 · 确认能连通 Telegram**
+
+国内直连 `api.telegram.org` 通常不通（DNS 污染/连接重置）。两条路：
+
+```env
+# 路线 A：本机或服务器配代理（urllib 会自动读环境变量）
+HTTPS_PROXY=http://127.0.0.1:7890
+
+# 路线 B：自建反向代理
+TELEGRAM_API_BASE=https://tg.你的域名.com
+```
+
+> ⚠️ **不要用公共第三方反代。** 那等于把 bot token 交给对方，
+> 对方可以冒充你的机器人、读取全部消息。要么自建，要么别用。
+
+**Step 4 · 启动并验证**
+
+```bash
+python start.py
+```
+
+打开控制台 → 设置页会看到 **Telegram 连接** 区块，或直接访问：
+
+```
+GET /api/telegram/connection   通道状态
+GET /api/telegram/test         真实调 getMe 验证 token 与网络
+```
+
+**排查对照表**
+
+| 现象 | 原因 | 处理 |
+|---|---|---|
+| `409 Conflict` | 同一 token 有另一个消费者 | 确认没重复启动；取消 webhook |
+| `401 Unauthorized` | token 抄错或被 revoke | BotFather 重新生成 |
+| 网络错误 / Tunnel 502 | 连不上 api.telegram.org | 配代理或自建反代 |
+| 机器人不响应 | 通道没起或 offset 卡住 | 看诊断页的 `polling` 与日志 |
+| 按钮一直转圈 | `answerCallbackQuery` 没发 | 已内置必答，若仍出现请查日志 |
+
+**能力范围**
+
+- ✅ 文本消息、指令（含群聊 `/status@bot` 形式）、内联键盘点击
+- ✅ 4096 字符自动分段（只有末段挂按钮）
+- ✅ 429 限流自动退避（读 `retry_after`）
+- ✅ 启动时上传命令菜单（`setMyCommands`，按 allbot 成员合并去重）
+- ⚠️ 图片/文件暂不支持（收到会明确回提示，不静默丢弃）
+
+**发送策略：默认不设 parse_mode**
+
+机器人输出里满是 `* _ [ ] ( )`，一旦启用 MarkdownV2 又漏转义，整条消息会
+400 报 `can't parse entities` —— 这是接 TG 最高频的线上故障。宁可少点粗体，
+也不要消息发不出去。
+
+**多实例限制**
+
+一个 token 只能被一个进程长轮询。要同时跑多个机器人，只能在同一个进程里
+用 allbot 路由（本项目的做法），不要起两个 `start.py`。
 
 ### 7.2 飞书（开放平台）—— 已实现，用官方 SDK
 
@@ -769,7 +841,7 @@ python scripts/install_git_hooks.py --uninstall
 ## 8. 测试与验收
 
 ```
-python run_all_tests.py            # 308/308 通过
+python run_all_tests.py            # 330/330 通过
 ```
 
 覆盖：核心库（FTS 中文检索/加密防篡改/队列状态机/多线程并发读/入队去重/排序与
