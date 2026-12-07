@@ -2,8 +2,8 @@
 import re
 from collections import Counter
 
-from core.bus import BaseBot
 from core.utils import extract_keywords, is_water_post, truncate
+from .wx_base import WxBot
 
 LINE_RE = re.compile(r"^([^:：]{1,20})[:：]\s*(.*)$")
 URL_RE = re.compile(r"https?://\S+")
@@ -110,10 +110,9 @@ def render_digest(d: dict) -> str:
     return "\n".join(lines)
 
 
-class WxGroupRadar(BaseBot):
+class WxGroupRadar(WxBot):
     bot_id = "wx-group-radar"
     name = "群聊摘要雷达"
-    platform = "wechat"
     description = "批量群聊记录 → 过滤水贴 → 话题/结论/链接/待回复"
     help_text = (
         "📡 群聊雷达：直接粘贴批量群聊记录（格式「张三: 消息」），自动生成摘要。\n"
@@ -122,8 +121,10 @@ class WxGroupRadar(BaseBot):
     )
 
     def handle(self, msg):
-        text = (msg.text or "").strip()
-        low = text.lower()
+        raw = (msg.text or "").strip()
+        # 口语归一化：把「帮我查一下XX」还原成「XX」，让下面的匹配能命中
+        text = self.parse_spoken(raw)
+        low = raw.lower()
         if low in ("/help", "帮助", "/start"):
             return [self.reply_text(self.help_text)]
         if text.startswith("摘要历史"):

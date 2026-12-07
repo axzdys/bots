@@ -66,9 +66,11 @@ class FeishuDomainGuard(BaseBot):
         "· 确认续费 <id>       确认续费完成（→正常）"
     )
 
-    def __init__(self, db, bus=None, cfg: dict | None = None):
+    def __init__(self, db, bus=None, cfg: dict | None = None, bitable=None):
         super().__init__(db, bus, cfg)
-        self.bitable = BitableEngine(db)
+        # bitable 可注入：simulate 用本地引擎，openapi 用真实多维表格引擎。
+        # 两者接口完全一致，机器人代码不感知差异。
+        self.bitable = bitable if bitable is not None else BitableEngine(db)
         self.bitable.create_table(DOMAIN_TABLE, DOMAIN_FIELDS)
         self.warn_days = int(self.cfg.get("warn_days", env_int("FEISHU_DOMAIN_WARN_DAYS", 30)))
         self.urgent_days = int(self.cfg.get("urgent_days", env_int("FEISHU_DOMAIN_URGENT_DAYS", 7)))
@@ -216,33 +218,80 @@ class FeishuDomainGuard(BaseBot):
 
     def _list_card(self) -> dict:
         rows = self.bitable.list_records(DOMAIN_TABLE)
-        cb = CardBuilder(f"🌐 域名资产台账（{len(rows)} 条）", "blue")
+        if not rows:
+            cb = CardBuilder("🌐 域名资产台账", "grey")
+            cb.markdown("还没有录入域名。")
+            cb.markdown("用「录入域名 域名=example.com 注册商=阿里云 到期日期=2027-01-15」添加。")
+            return cb.build()
         status_seq = {"已过期": 0, "7天内紧急": 1, "30天内临期": 2, "已续费待确认": 3, "正常": 4}
-        for r in sorted(rows, key=lambda x: status_seq.get(x["fields"].get("预警状态"), 5)):
-            f = r["fields"]
-            cb.markdown(
-                f"**{f.get('域名')}** [{f.get('预警状态')}]  到期 {f.get('到期日期')}（{self._days_str(f.get('剩余天数'))}）｜{f.get('注册商', '-')}｜¥{f.get('续费价格', '-')}"
+        rows.sort(key=lambda x: status_seq.get(x["fields"].get("预警状态"), 5))
+        urgent = [r for r in rows if r["fields"].get("预警状态") in
+                  (STATUS_EXPIRED, STATUS_URGENT, STATUS_WARN)]
+        renewed = [r for r in rows if r["fields"].get("预警状态") == STATUS_RENEWED]
+        expired = [r for r in rows if r["fields"].get("预警状态") == STATUS_EXPIRED]
+        annual = sum(float(r["fields"].get("续费价格") or 0) for r in rows)
+        tpl = "red" if expired else ("orange" if urgent else "green")
+
+        cb = CardBuilder(f"🌐 域名资产台账 · {len(rows)} 个", tpl)
+        cb.fields([
+            ("到期需处理", f"**{len(urgent)}** 个"),
+            ("年度续费", f"**¥{annual:,.0f}**"),
+        ], columns=2)
+        cb.divider()
+
+        icon_of = {STATUS_EXPIRED: "🔴", STATUS_URGENT: "🔴", STATUS_WARN: "🟠",
+                   STATUS_RENEWED: "🟡", STATUS_OK: "🟢"}
+        show = rows[:12]
+        cb.table(
+            ["域名", "状态", "到期日", "剩余"],
+            [[f"{icon_of.get(f.get('预警状态'), '·')} {f.get('域名', '-')}",
+              f.get("预警状态", "-"),
+              f.get("到期日期", "-"),
+              self._days_short(f.get("剩余天数"))]
+             for f in (r["fields"] for r in show)],
+            aligns=["left", "left", "left", "right"],
+        )
+        if len(rows) > len(show):
+            cb.markdown(f"*（表格仅列前 {len(show)} 个，共 {len(rows)} 个）*")
+
+        if urgent:
+            cb.collapsible(
+                f"⚠️ 需要处理（{len(urgent)} 个）",
+                [f"- {r['fields'].get('域名')} ｜ {r['fields'].get('预警状态')} ｜ "
+                 f"{self._days_str(r['fields'].get('剩余天数'))}"
+                 for r in urgent],
             )
-        cb.button("立即巡检", {"action": "domain_inspect_all"})
+        if renewed:
+            cb.collapsible(
+                f"🟡 已续费待确认（{len(renewed)} 个）",
+                [f"- {r['fields'].get('域名')} → {r['fields'].get('到期日期')}" for r in renewed],
+            )
+
+        cb.button("🔍 立即巡检", {"action": "domain_inspect_all"}, "primary")
+        cb.note("巡检会重算剩余天数与预警状态；临期域名会自动推送提醒卡片")
         return cb.build()
 
     # ------------------------------------------------------------ 卡片
     def _record_card(self, rec: dict, with_action: bool = True) -> dict:
         f = rec["fields"]
         status = f.get("预警状态", STATUS_OK)
-        cb = CardBuilder(f"🌐 域名：{f.get('域名')}", header_template_for_status(status))
-        cb.kv_line("预警状态", f"**{status}**")
-        cb.kv_line("到期日期", f"{f.get('到期日期')}（{self._days_str(f.get('剩余天数'))}）")
-        cb.kv_line("注册商", f.get("注册商", "-"))
-        cb.kv_line("DNS托管", f.get("DNS托管", "-"))
-        cb.kv_line("自动续费", f.get("自动续费", "-"))
-        cb.kv_line("续费价格", f"¥{f.get('续费价格')}" if f.get("续费价格") is not None else "-")
+        cb = CardBuilder(f"🌐 {f.get('域名')}", header_template_for_status(status))
+        cb.fields([
+            ("预警状态", f"**{status}**"),
+            ("到期日期", f"{f.get('到期日期')}"),
+            ("剩余天数", self._days_str(f.get("剩余天数"))),
+            ("注册商", f.get("注册商", "-")),
+            ("DNS 托管", f.get("DNS托管", "-")),
+            ("自动续费", f.get("自动续费", "-")),
+        ], columns=2)
+        if f.get("续费价格") is not None:
+            cb.kv_line("续费价格", f"¥{f.get('续费价格')}")
         if f.get("用途与备注"):
-            cb.kv_line("用途与备注", truncate(str(f["用途与备注"]), 50))
-        cb.kv_line("最后巡检时间", f.get("最后巡检时间", "-"))
+            cb.divider()
+            cb.markdown(f"**备注**\n{truncate(str(f['用途与备注']), 50)}")
         if with_action:
-            cb.button("✅ 标记已续费", {"action": "domain_mark_renewed", "record_id": rec["id"]})
-        cb.note(f"记录 #{rec['id']} ｜ 状态说明：{status}")
+            cb.button("✅ 标记已续费", {"action": "domain_mark_renewed", "record_id": rec["id"]}, "primary")
+        cb.note(f"记录 #{rec['id']} ｜ 最后巡检 {f.get('最后巡检时间', '-')}")
         return cb.build()
 
     def _domain_card(self, record_id: int) -> dict:
@@ -253,17 +302,33 @@ class FeishuDomainGuard(BaseBot):
     def _days_str(days) -> str:
         if days is None:
             return "未知"
+        days = int(round(float(days)))
         if days < 0:
             return f"已过期 {-days} 天"
         if days == 0:
             return "今天到期"
         return f"剩余 {days} 天"
 
+    @staticmethod
+    def _days_short(days) -> str:
+        """表格里用的紧凑写法。"""
+        if days is None:
+            return "-"
+        days = int(round(float(days)))
+        if days < 0:
+            return f"过期 {-days} 天"
+        if days == 0:
+            return "今天"
+        return f"{days} 天"
+
     # ------------------------------------------------------------ 卡片回调
     def handle_callback(self, cb: dict, user_name: str = "用户") -> list:
         action = cb.get("action")
         if action == "domain_mark_renewed":
-            outs = self._do_mark_renewed(int(cb["record_id"]), user_name)
+            rid = self.bitable.parse_id(cb.get("record_id"))
+            if not rid:
+                return [self.reply_text("回调缺少域名记录 ID")]
+            outs = self._do_mark_renewed(rid, user_name)
             return outs
         if action == "domain_inspect_all":
             return self._cmd_inspect_push()

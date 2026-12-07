@@ -2,8 +2,9 @@
 import re
 from datetime import date
 
-from core.bus import BaseBot
 from core.utils import parse_amount, truncate
+from .wx_base import WxBot
+from .wx_ui import extract_expense
 
 CATEGORY_MAP = [
     ("餐饮", ["午餐", "晚餐", "早餐", "午饭", "晚饭", "饭", "餐", "外卖", "奶茶", "咖啡", "火锅", "烧烤", "夜宵", "宵夜", "面", "粉", "饮料"]),
@@ -25,10 +26,9 @@ def guess_category(item: str) -> str:
     return "其他"
 
 
-class WxQuickLedger(BaseBot):
+class WxQuickLedger(WxBot):
     bot_id = "wx-quick-ledger"
     name = "快速记账本"
-    platform = "wechat"
     description = "自然语言记账 / AA 分账 / 分类统计 / 月度报表"
     help_text = (
         "💰 快速记账：\n"
@@ -41,10 +41,17 @@ class WxQuickLedger(BaseBot):
     )
 
     def handle(self, msg):
-        text = (msg.text or "").strip()
-        low = text.lower()
+        raw = (msg.text or "").strip()
+        text = self.parse_spoken(raw)
+        low = raw.lower()
+
         if low in ("/help", "帮助", "/start"):
             return [self.reply_text(self.help_text)]
+        # 「本月账单」「上月报表」——归一化后时间词在前面，指令词在后面
+        if text.endswith("账单"):
+            return [self.reply_text(self._bill(text[:-2].strip()))]
+        if text.endswith("报表"):
+            return [self.reply_text(self._report(text[:-2].strip()))]
         if text.startswith("记一笔"):
             return [self._expense(text[3:].strip(), msg)]
         if text.startswith("收入"):
@@ -57,10 +64,32 @@ class WxQuickLedger(BaseBot):
             return [self.reply_text(self._balance(text[2:].strip()))]
         if text.startswith("报表") or low.startswith("/report"):
             return [self.reply_text(self._report(text[2:].strip()))]
+
+        # ---- 口语化入口：微信用户不会说「记一笔 午餐 28元」----
+        # 「午饭28」「打车花了35」「晚上吃了火锅200」直接识别成消费
+        spoken = extract_expense(raw)
+        if spoken:
+            item, amount = spoken
+            return [self._expense(f"{item} {amount:g}", msg)]
+        # 「工资12000」「收入 12000」这类收入
+        m = re.match(r"^(工资|薪水|奖金|红包|收入|报销|赚了)\s*(\d+(?:\.\d+)?)?\s*$", raw)
+        if m:
+            amount = m.group(2)
+            if amount:
+                return [self._income(f"{m.group(1)} {amount}", msg)]
+        # 「收入 兼职 500」这类带项目名的
+        m = re.match(r"^(工资|薪水|奖金|红包|收入|报销|赚了)\s+(\S+?)\s+(\d+(?:\.\d+)?)$", raw)
+        if m:
+            return [self._income(f"{m.group(2)} {m.group(3)}", msg)]
+        # 「28 午饭」这种金额在前
+        m = re.match(r"^(\d+(?:\.\d+)?)\s*(\S+)$", raw)
+        if m and parse_amount(m.group(1)) is not None:
+            return [self._expense(f"{m.group(2)} {m.group(1)}", msg)]
+
         # 直接「项目 金额」形式
-        m = re.match(r"^\S+\s+\d", text)
-        if m and parse_amount(text.split()[-1]) is not None:
-            return [self._expense(text, msg)]
+        m = re.match(r"^\S+\s+\d", raw)
+        if m and parse_amount(raw.split()[-1]) is not None:
+            return [self._expense(raw, msg)]
         return [self.reply_text("未识别指令。\n" + self.help_text)]
 
     # ------------------------------------------------------------ 记账

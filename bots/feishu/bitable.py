@@ -49,13 +49,16 @@ class BitableEngine:
             self.db.conn.commit()
 
     def get_table(self, name: str) -> dict | None:
-        row = self.db.conn.execute("SELECT * FROM bitable_tables WHERE name=?", (name,)).fetchone()
+        with self.db.lock:
+            row = self.db.conn.execute("SELECT * FROM bitable_tables WHERE name=?", (name,)).fetchone()
         if not row:
             return None
         return {"name": row["name"], "fields": json.loads(row["fields"])}
 
     def list_tables(self) -> list[dict]:
-        return [self.get_table(r["name"]) for r in self.db.conn.execute("SELECT name FROM bitable_tables").fetchall()]
+        with self.db.lock:
+            names = [r["name"] for r in self.db.conn.execute("SELECT name FROM bitable_tables").fetchall()]
+        return [self.get_table(n) for n in names]
 
     def field_keys(self, name: str) -> list[str]:
         t = self.get_table(name)
@@ -146,12 +149,12 @@ class BitableEngine:
             return cur.lastrowid
 
     def update_record(self, name: str, record_id: int, patch: dict) -> None:
-        cleaned = self.validate(name, patch, partial=True)
-        row = self.get_record(name, record_id)
-        if not row:
-            raise BitableError(f"记录不存在: #{record_id}")
-        merged = {**row["fields"], **cleaned}
-        with self.db.lock:
+        with self.db.lock:  # 读-合并-写需在同一把锁内，避免并发覆盖
+            cleaned = self.validate(name, patch, partial=True)
+            row = self.get_record(name, record_id)
+            if not row:
+                raise BitableError(f"记录不存在: #{record_id}")
+            merged = {**row["fields"], **cleaned}
             self.db.conn.execute(
                 "UPDATE bitable_records SET fields=?, updated_at=? WHERE id=? AND table_name=?",
                 (json.dumps(merged, ensure_ascii=False), now_iso(), record_id, name),
@@ -167,18 +170,20 @@ class BitableEngine:
             return cur.rowcount > 0
 
     def get_record(self, name: str, record_id: int) -> dict | None:
-        row = self.db.conn.execute(
-            "SELECT * FROM bitable_records WHERE id=? AND table_name=?", (record_id, name)
-        ).fetchone()
+        with self.db.lock:
+            row = self.db.conn.execute(
+                "SELECT * FROM bitable_records WHERE id=? AND table_name=?", (record_id, name)
+            ).fetchone()
         if not row:
             return None
         return {"id": row["id"], "fields": json.loads(row["fields"]),
                 "created_at": row["created_at"], "updated_at": row["updated_at"]}
 
     def list_records(self, name: str, limit: int = 500) -> list[dict]:
-        rows = self.db.conn.execute(
-            "SELECT * FROM bitable_records WHERE table_name=? ORDER BY id LIMIT ?", (name, limit)
-        ).fetchall()
+        with self.db.lock:
+            rows = self.db.conn.execute(
+                "SELECT * FROM bitable_records WHERE table_name=? ORDER BY id LIMIT ?", (name, max(1, int(limit)))
+            ).fetchall()
         return [{"id": r["id"], "fields": json.loads(r["fields"]),
                  "created_at": r["created_at"], "updated_at": r["updated_at"]} for r in rows]
 
@@ -194,7 +199,28 @@ class BitableEngine:
         return rows
 
     def count(self, name: str) -> int:
-        row = self.db.conn.execute(
-            "SELECT COUNT(*) AS n FROM bitable_records WHERE table_name=?", (name,)
-        ).fetchone()
-        return row["n"]
+        with self.db.lock:
+            row = self.db.conn.execute(
+                "SELECT COUNT(*) AS n FROM bitable_records WHERE table_name=?", (name,)
+            ).fetchone()
+        return int(row["n"])
+
+    # ------------------------------------------------------------ ID 工具
+    @staticmethod
+    def parse_id(record_id) -> int | str:
+        """统一解析 record_id。
+
+        本地引擎用的是自增整数，飞书真实引擎返回的是 "recxxxxx" 字符串。
+        机器人统一调用本方法解析，两种引擎下都能正确工作。
+
+        本地模式下尽量转 int（配合 SQL 查询）；转不了就原样返回，
+        避免因类型不符直接抛异常让按钮点了没反应。
+        """
+        if record_id is None:
+            return ""
+        if isinstance(record_id, int):
+            return record_id
+        s = str(record_id).strip()
+        if s.isdigit():
+            return int(s)
+        return s

@@ -126,5 +126,74 @@ def seed_demo(rt) -> dict:
         rt.bus.send_simulated("tg-infra-watch", "告警 db-master CPU 使用率 92% critical")
         seeded["infra"] = 3
 
+    # ---------- 第五批：新增机器人的演示数据 ----------
+    if not db.find_records("wx-habit-coach", "habit", limit=1):
+        rt.bus.send_simulated("wx-habit-coach", "习惯 早起")
+        rt.bus.send_simulated("wx-habit-coach", "习惯 跑步 每周3次")
+        rt.bus.send_simulated("wx-habit-coach", "打卡 早起")
+        seeded["habits"] = 2
+
+    if not db.find_records("wx-budget-guard", "budget", limit=1):
+        rt.bus.send_simulated("wx-budget-guard", "预算 总 3000")
+        rt.bus.send_simulated("wx-budget-guard", "预算 餐饮 800")
+        seeded["budgets"] = 2
+
+    if not db.find_records("wx-subscription-keeper", "subscription", limit=1):
+        soon = (date.today() + timedelta(days=9)).strftime("%m-%d")
+        rt.bus.send_simulated("wx-subscription-keeper", f"订阅 音乐会员 25/月 到期{soon}")
+        rt.bus.send_simulated("wx-subscription-keeper", f"订阅 云盘 199/年 到期{(date.today() + timedelta(days=120)).isoformat()}")
+        seeded["subscriptions"] = 2
+
+    if not db.find_records("wx-vehicle-keeper", "expiry", limit=1):
+        rt.bus.send_simulated("wx-vehicle-keeper", f"车辆 保养 到期 {(date.today() + timedelta(days=25)).isoformat()} 周期12月")
+        rt.bus.send_simulated("wx-vehicle-keeper", f"证件 驾照 到期 {(date.today() + timedelta(days=600)).isoformat()}")
+        seeded["expiry"] = 2
+
+    if not db.find_records("wx-shopping-list", "list", limit=1):
+        rt.bus.send_simulated("wx-shopping-list", "清单 买菜")
+        rt.bus.send_simulated("wx-shopping-list", "加 买菜 西红柿 2斤")
+        rt.bus.send_simulated("wx-shopping-list", "加 买菜 鸡蛋 1盒")
+        rt.bus.send_simulated("wx-shopping-list", "加 买菜 牛奶")
+        seeded["shopping"] = 1
+
+    if not db.find_records("wx-recipe-book", "recipe", limit=1):
+        rt.bus.send_simulated("wx-recipe-book", "菜谱 番茄炒蛋 食材=番茄,鸡蛋 步骤=打蛋;炒蛋;下番茄;调味")
+        rt.bus.send_simulated("wx-recipe-book", "菜谱 青椒肉丝 食材=青椒,肉丝 步骤=腌肉;炒肉;下青椒")
+        seeded["recipes"] = 2
+
+    if not db.find_records("tg-link-toolbox", "link", limit=1):
+        rt.bus.send_simulated("tg-link-toolbox", "清洗 https://example.com/guide?id=7&utm_source=tg&utm_medium=share")
+        rt.bus.send_simulated("tg-link-toolbox", "清洗 https://docs.example.com/api?spm=a1z.123&ref=home")
+        seeded["links"] = 2
+
+    if not db.find_records("tg-keyword-radar", "keyword", limit=1):
+        rt.bus.send_simulated("tg-keyword-radar", "关键词 加 域名")
+        rt.bus.send_simulated("tg-keyword-radar", "关键词 加 监控")
+        seeded["keywords"] = 2
+
+    if not db.find_records("tg-release-watch", "repo", limit=1):
+        rt.bus.send_simulated("tg-release-watch", "监控 add sqlite/sqlite")
+        rt.bus.send_simulated("tg-release-watch", "监控 add curl/curl")
+        seeded["repos"] = 2
+
+    if not rt.bitable.count("合同台账"):
+        soon = (date.today() + timedelta(days=18)).isoformat()
+        far = (date.today() + timedelta(days=240)).isoformat()
+        rt.bus.send_simulated("feishu-contract-guard",
+                              f"录入合同 名称=年度运维服务 对方=云端科技 类型=服务 金额=60000 到期={soon} 负责人=张三")
+        rt.bus.send_simulated("feishu-contract-guard",
+                              f"录入合同 名称=办公室租赁 对方=创业园区 类型=租赁 金额=120000 到期={far} 负责人=李四")
+        seeded["contracts"] = 2
+
+    if not rt.bitable.count("设备台账"):
+        rt.bus.send_simulated("feishu-asset-ledger", "录入设备 编号=NB-001 名称=MacBook Pro 类型=笔记本 保修=2026-12-10")
+        rt.bus.send_simulated("feishu-asset-ledger", "录入设备 编号=MN-002 名称=Dell 27寸 类型=显示器 保修=2029-01-01")
+        rt.bus.send_simulated("feishu-asset-ledger", "领用 NB-001 张三")
+        seeded["assets"] = 2
+
+    if not db.find_records("feishu-oncall-roster", "roster", limit=1):
+        rt.bus.send_simulated("feishu-oncall-roster", "排班 张三,李四,王五")
+        seeded["roster"] = 1
+
     db.audit("system", "runtime", "seed_demo", f"演示数据灌入完成：{seeded}")
     return seeded

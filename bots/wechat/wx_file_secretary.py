@@ -5,8 +5,8 @@ import shutil
 from datetime import date
 from pathlib import Path
 
-from core.bus import BaseBot
 from core.utils import truncate
+from .wx_base import WxBot
 
 CATEGORY_MAP = [
     ("文档", {".pdf", ".doc", ".docx", ".txt", ".md", ".xls", ".xlsx", ".ppt", ".pptx", ".csv"}),
@@ -30,10 +30,9 @@ def sanitize(name: str) -> str:
     return re.sub(r'[<>:"/\\|?*]', "_", name)
 
 
-class WxFileSecretary(BaseBot):
+class WxFileSecretary(WxBot):
     bot_id = "wx-file-secretary"
     name = "文件归档秘书"
-    platform = "wechat"
     description = "自动重命名归档 + 分类索引 + 关键词检索"
     help_text = (
         "📁 文件秘书：\n"
@@ -49,8 +48,10 @@ class WxFileSecretary(BaseBot):
         self.archive_root = self.cfg.get("archive_root") or "./data/archive"
 
     def handle(self, msg):
-        text = (msg.text or "").strip()
-        low = text.lower()
+        raw = (msg.text or "").strip()
+        # 口语归一化：把「帮我查一下XX」还原成「XX」，让下面的匹配能命中
+        text = self.parse_spoken(raw)
+        low = raw.lower()
         if low in ("/help", "帮助", "/start"):
             return [self.reply_text(self.help_text)]
         if text.startswith("归档执行"):

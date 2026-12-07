@@ -66,9 +66,11 @@ class FeishuVaultSync(BaseBot):
         "🔒 安全规则：凭证加密存储，聊天与日志永不回显明文。"
     )
 
-    def __init__(self, db, bus=None, cfg: dict | None = None):
+    def __init__(self, db, bus=None, cfg: dict | None = None, bitable=None):
         super().__init__(db, bus, cfg)
-        self.bitable = BitableEngine(db)
+        # bitable 可注入：simulate 用本地引擎，openapi 用真实多维表格引擎。
+        # 两者接口完全一致，机器人代码不感知差异。
+        self.bitable = bitable if bitable is not None else BitableEngine(db)
         self.bitable.create_table(VAULT_TABLE, VAULT_FIELDS)
         key = self.cfg.get("master_key")
         if not key:
@@ -103,7 +105,7 @@ class FeishuVaultSync(BaseBot):
         if text.startswith("查账号"):
             return [self.reply_text(self._cmd_query(text[3:].strip()))]
         if text.startswith("账号列表"):
-            return [self.reply_text(self._cmd_list(text[4:].strip()))]
+            return [self.reply_card(self._list_card(text[4:].strip()), text="账号列表")]
         if text.startswith("更新账号"):
             return [self._cmd_update(text[4:].strip(), msg.user_name)]
         if text.startswith("标记改密"):
@@ -221,28 +223,115 @@ class FeishuVaultSync(BaseBot):
         return self.reply_text("✅ 校验通过：凭证匹配。" if ok else "❌ 校验失败：凭证不匹配。")
 
     # ------------------------------------------------------------ 卡片
+    def _list_card(self, category: str = "", only_risk: bool = False) -> dict:
+        rows = self.bitable.list_records(VAULT_TABLE)
+        if category:
+            rows = [r for r in rows if r["fields"].get("分类标签") == category]
+        if only_risk:
+            rows = [r for r in rows if r["fields"].get("安全状态") in ("待补全2FA", "建议改密")]
+        if not rows:
+            cb = CardBuilder("🔐 账号台账", "green" if only_risk else "grey")
+            cb.markdown("没有需要处理的账号。" if only_risk else "暂无账号记录。")
+            if not only_risk:
+                cb.markdown("用「录入账号 平台=GitHub 账号=xxx」添加。")
+            return cb.build()
+
+        risky = [r for r in rows if r["fields"].get("安全状态") in ("待补全2FA", "建议改密")]
+        disabled = [r for r in rows if r["fields"].get("安全状态") == "已停用"]
+        active = [r for r in rows if r["fields"].get("安全状态") != "已停用"]
+        template = "orange" if risky else "green"
+
+        cb = CardBuilder(f"🔐 账号台账 · {len(active)} 个在用"
+                         + (f"（分类：{category}）" if category else ""), template)
+        cb.fields([
+            ("在用账号", f"**{len(active)}** 个"),
+            ("需处理", f"**{len(risky)}** 个"),
+        ], columns=2)
+        cb.divider()
+
+        show = rows[:14]
+        cb.table(
+            ["平台", "账号", "2FA", "状态"],
+            [[f.get("平台/服务名称", "-"),
+              mask_account(f.get("账号/用户名", "")),
+              "✅" if f.get("2FA/验证方式") not in ("未开启", "", None) else "❌",
+              f.get("安全状态", "-")]
+             for f in (r["fields"] for r in show)],
+            aligns=["left", "left", "center", "left"],
+        )
+        if len(rows) > len(show):
+            cb.markdown(f"*（表格仅列前 {len(show)} 个，共 {len(rows)} 个）*")
+
+        if risky:
+            cb.collapsible(
+                f"⚠️ 需要处理（{len(risky)} 个）",
+                [f"- {r['fields'].get('平台/服务名称')}：{r['fields'].get('安全状态')}"
+                 + ("（未开 2FA）" if r["fields"].get("2FA/验证方式") == "未开启" else "")
+                 for r in risky],
+            )
+        if disabled:
+            cb.collapsible(
+                f"已停用（{len(disabled)} 个）",
+                [f"- {r['fields'].get('平台/服务名称')}（{r['fields'].get('最近修改时间', '-')}）"
+                 for r in disabled],
+            )
+
+        if not only_risk and (risky or disabled):
+            cb.button("⚠️ 只看需处理", {"action": "vault_filter_risk"}, "default")
+        cb.note("账号与邮箱已脱敏展示；凭证以 ENC:v1 密文存储，聊天与日志均不回显明文")
+        return cb.build()
+
     def _record_card(self, rec: dict, masked: bool = True) -> dict:
         f = rec["fields"]
         status = f.get("安全状态", "正常")
         template = {"正常": "green", "建议改密": "orange", "待补全2FA": "yellow", "已停用": "grey"}.get(status, "blue")
-        cb = CardBuilder(f"🔑 账号：{f.get('平台/服务名称')}", template)
-        cb.kv_line("安全状态", f"**{status}**")
-        cb.kv_line("账号/用户名", mask_account(f.get("账号/用户名", "")) if masked else f.get("账号/用户名", "-"))
-        cb.kv_line("绑定邮箱", mask_email(f.get("绑定邮箱", "")) if masked else f.get("绑定邮箱", "-"))
-        cb.kv_line("分类标签", f.get("分类标签", "-"))
-        cb.kv_line("登录地址", mask_url(f.get("登录地址", "")) if masked else f.get("登录地址", "-"))
-        cb.kv_line("2FA/验证方式", f.get("2FA/验证方式", "-"))
+        cb = CardBuilder(f"🔑 {f.get('平台/服务名称')}", template)
+        cb.fields([
+            ("安全状态", f"**{status}**"),
+            ("分类标签", f.get("分类标签", "-")),
+            ("账号/用户名", mask_account(f.get("账号/用户名", "")) if masked else f.get("账号/用户名", "-")),
+            ("2FA/验证方式", f.get("2FA/验证方式", "-")),
+            ("绑定邮箱", mask_email(f.get("绑定邮箱", "")) if masked else f.get("绑定邮箱", "-")),
+            ("最近修改", f.get("最近修改时间", "-")),
+        ], columns=2)
+        if f.get("登录地址"):
+            cb.kv_line("登录地址", mask_url(f["登录地址"]) if masked else f["登录地址"])
         sec = f.get("加密凭证/密码提示", "")
         cb.kv_line("加密凭证", mask_token(sec) if sec else "-")
-        cb.kv_line("最近修改时间", f.get("最近修改时间", "-"))
         if f.get("备注"):
-            cb.kv_line("备注", truncate(f["备注"], 40))
+            cb.divider()
+            cb.markdown(f"**备注**\n{truncate(f['备注'], 40)}")
         if status == "待补全2FA":
             cb.markdown("⚠️ **安全提示**：该账号未开启 2FA，建议尽快绑定验证器 App。")
         if status == "建议改密":
             cb.markdown("⚠️ **安全提示**：该账号存在泄露风险或长期未改密，建议尽快更换密码。")
+        if status not in ("已停用",):
+            cb.buttons([
+                ("标记改密", {"action": "vault_mark_renew", "record_id": rec["id"]}, "default"),
+                ("标记停用", {"action": "vault_mark_disabled", "record_id": rec["id"]}, "danger"),
+            ])
         cb.note(f"记录 #{rec['id']} ｜ 凭证以 ENC:v1 密文存储，聊天与日志不回显明文")
         return cb.build()
+
+    # ------------------------------------------------------------ 卡片回调
+    def handle_callback(self, cb: dict, user_name: str = "用户") -> list:
+        action = cb.get("action")
+        if action == "vault_filter_risk":
+            return [self.reply_card(self._list_card(only_risk=True), text="只看需处理")]
+        rid = self.bitable.parse_id(cb.get("record_id"))
+        if not rid:
+            return [self.reply_text("回调缺少记录 ID")]
+        status = {"vault_mark_renew": "建议改密", "vault_mark_disabled": "已停用"}.get(action)
+        if not status:
+            return [self.reply_text(f"未知卡片动作：{action}")]
+        try:
+            self.bitable.update_record(VAULT_TABLE, rid, {
+                "安全状态": status, "最近修改时间": date.today().isoformat()})
+        except BitableError as e:
+            return [self.reply_text(f"❌ {e}")]
+        rec = self.bitable.get_record(VAULT_TABLE, rid)
+        self.db.audit(user_name, self.bot_id, "vault_callback", f"#{rid} 状态→{status}")
+        return [self.reply_card(self._record_card(rec), text=f"安全状态已更新为 {status}")]
 
     def masked_record_view(self, rec: dict) -> dict:
         """Web 控制台用：返回脱敏后的字段视图。"""

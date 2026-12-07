@@ -2,8 +2,8 @@
 import re
 from datetime import date, timedelta
 
-from core.bus import BaseBot
 from core.utils import parse_cn_date, truncate
+from .wx_base import WxBot
 
 
 def next_birthday(mmdd: str, today: date) -> tuple[date | None, int]:
@@ -28,10 +28,9 @@ def next_birthday(mmdd: str, today: date) -> tuple[date | None, int]:
     return d, (d - today).days
 
 
-class WxSocialCrm(BaseBot):
+class WxSocialCrm(WxBot):
     bot_id = "wx-social-crm"
     name = "好友关系管家"
-    platform = "wechat"
     description = "好友档案、生日喜好、借还往来、约饭备忘与临期提醒"
     help_text = (
         "👥 好友管家：\n"
@@ -45,8 +44,10 @@ class WxSocialCrm(BaseBot):
     )
 
     def handle(self, msg):
-        text = (msg.text or "").strip()
-        low = text.lower()
+        raw = (msg.text or "").strip()
+        # 口语归一化：把「帮我查一下XX」还原成「XX」，让下面的匹配能命中
+        text = self.parse_spoken(raw)
+        low = raw.lower()
         if low in ("/help", "帮助", "/start"):
             return [self.reply_text(self.help_text)]
         if text.startswith("好友添加") or text.startswith("添加好友"):

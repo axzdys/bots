@@ -9,7 +9,7 @@ import json
 from datetime import date, timedelta
 
 from core.bus import BaseBot
-from core.utils import fmt_money
+from core.utils import days_until, fmt_money
 
 from .bitable import BitableEngine
 from .cards import CardBuilder
@@ -29,9 +29,11 @@ class FeishuBitableReporter(BaseBot):
         "（每日定时巡检由调度器触发：bitable_weekly_report）"
     )
 
-    def __init__(self, db, bus=None, cfg: dict | None = None):
+    def __init__(self, db, bus=None, cfg: dict | None = None, bitable=None):
         super().__init__(db, bus, cfg)
-        self.bitable = BitableEngine(db)
+        # bitable 可注入：simulate 用本地引擎，openapi 用真实多维表格引擎。
+        # 两者接口完全一致，机器人代码不感知差异。
+        self.bitable = bitable if bitable is not None else BitableEngine(db)
 
     def handle(self, msg):
         text = (msg.text or "").strip()
@@ -105,7 +107,10 @@ class FeishuBitableReporter(BaseBot):
                 "annual_cost": round(annual_cost, 2),
                 "attention": [
                     {"id": r["id"], "domain": r["fields"].get("域名"), "status": r["fields"].get("预警状态"),
-                     "days": r["fields"].get("剩余天数"), "due": r["fields"].get("到期日期")}
+                     # 用到期日实时计算，避免表里存的「剩余天数」是上次巡检时的旧快照
+                     "days": (days_until(r["fields"]["到期日期"], today)
+                              if r["fields"].get("到期日期") else None),
+                     "due": r["fields"].get("到期日期")}
                     for r in domains if r["fields"].get("预警状态") in (STATUS_WARN, STATUS_URGENT, STATUS_EXPIRED)
                 ],
             },
@@ -121,35 +126,74 @@ class FeishuBitableReporter(BaseBot):
     def build_report_card(self) -> dict:
         s = self.collect_stats()
         d, a = s["domains"], s["accounts"]
-        cb = CardBuilder(f"📋 多维表格巡检周报（{s['today']}）", "blue")
+        risk = d["status_count"]["已过期"] + d["status_count"]["7天内紧急"]
+        account_risk = a["sec_count"]["建议改密"] + a["sec_count"]["待补全2FA"]
+        tpl = "red" if risk else ("orange" if (d["status_count"]["30天内临期"] or account_risk) else "blue")
 
-        cb.markdown("**🌐 域名资产表**")
-        cb.markdown(
-            f"总计 {d['total']} 个 ｜ 🔴已过期 {d['status_count']['已过期']} ｜ "
-            f"🟠7天内紧急 {d['status_count']['7天内紧急']} ｜ 🟡30天内临期 {d['status_count']['30天内临期']} ｜ "
-            f"🟢正常 {d['status_count']['正常']} ｜ 已续费待确认 {d['status_count']['已续费待确认']}"
-        )
-        cb.markdown(f"💰 年度续费金额预估：**¥{fmt_money(d['annual_cost'])}**")
-        reg_str = " ｜ ".join(f"{k}×{v}" for k, v in sorted(d["registrar_count"].items(), key=lambda x: -x[1]))
-        cb.markdown(f"🏷️ 注册商分布：{reg_str or '-'}")
-        for item in d["attention"][:6]:
-            days = item["days"]
-            days_str = f"已过期 {-days} 天" if (days is not None and days < 0) else f"剩余 {days} 天"
-            cb.markdown(f"  ⚠️ {item['domain']}（{item['status']}，到期 {item['due']}，{days_str}）")
+        cb = CardBuilder(f"📋 多维表格巡检周报 · {s['today']}", tpl)
+        cb.fields([
+            ("域名总数", f"**{d['total']}** 个"),
+            ("其中高风险", f"**{risk}** 个"),
+            ("账号总数", f"**{a['total']}** 个"),
+            ("其中待处理", f"**{account_risk}** 个"),
+        ], columns=2)
+        cb.fields([
+            ("年度续费预估", f"**¥{fmt_money(d['annual_cost'])}**"),
+            ("未开启 2FA", f"**{len(a['no2fa'])}** 个"),
+        ], columns=2)
+        cb.divider()
 
-        cb.markdown("**🔐 账号资产表**")
-        cb.markdown(
-            f"总计 {a['total']} 个 ｜ 正常 {a['sec_count']['正常']} ｜ 建议改密 {a['sec_count']['建议改密']} ｜ "
-            f"待补全2FA {a['sec_count']['待补全2FA']} ｜ 已停用 {a['sec_count']['已停用']}"
+        cb.markdown("**🌐 域名状态分布**")
+        cb.table(
+            ["状态", "数量"],
+            [["🔴 已过期", d["status_count"]["已过期"]],
+             ["🔴 7 天内紧急", d["status_count"]["7天内紧急"]],
+             ["🟠 30 天内临期", d["status_count"]["30天内临期"]],
+             ["🟡 已续费待确认", d["status_count"]["已续费待确认"]],
+             ["🟢 正常", d["status_count"]["正常"]]],
+            aligns=["left", "right"],
         )
-        cat_str = " ｜ ".join(f"{k}×{v}" for k, v in sorted(a["category_count"].items(), key=lambda x: -x[1]))
-        cb.markdown(f"🏷️ 分类分布：{cat_str or '-'}")
+        reg_str = "、".join(f"{k}×{v}" for k, v in sorted(d["registrar_count"].items(), key=lambda x: -x[1]))
+        if reg_str:
+            cb.kv_line("注册商分布", reg_str)
+
+        cb.markdown("**🔐 账号安全分布**")
+        cb.table(
+            ["状态", "数量"],
+            [["正常", a["sec_count"]["正常"]],
+             ["建议改密", a["sec_count"]["建议改密"]],
+             ["待补全 2FA", a["sec_count"]["待补全2FA"]],
+             ["已停用", a["sec_count"]["已停用"]]],
+            aligns=["left", "right"],
+        )
+        cat_str = "、".join(f"{k}×{v}" for k, v in sorted(a["category_count"].items(), key=lambda x: -x[1]))
+        if cat_str:
+            cb.kv_line("分类分布", cat_str)
+
+        if d["attention"]:
+            cb.collapsible(
+                f"⚠️ 临期/过期域名（{len(d['attention'])}）",
+                [f"- {it['domain']}：{it['status']}，到期 {it['due']}，{self._days_text(it['days'])}"
+                 for it in d["attention"]],
+            )
         if a["no2fa"]:
-            cb.markdown(f"⚠️ 未开启 2FA（{len(a['no2fa'])} 个）：{'、'.join(a['no2fa'][:6])}{'…' if len(a['no2fa']) > 6 else ''}")
+            cb.collapsible(
+                f"⚠️ 未开启 2FA 的账号（{len(a['no2fa'])}）",
+                [f"- {x}" for x in a["no2fa"]],
+            )
 
         cb.button("🔄 重新巡检生成", {"action": "report_refresh"}, "primary")
-        cb.note("统计口径：年度续费预估 = 未来 12 个月内到期域名续费价格之和（已过期按立即续费计）")
+        cb.note("统计口径：年度续费预估 = 未来 12 个月内到期域名的续费价格之和（已过期按立即续费计）")
         return cb.build()
+
+    @staticmethod
+    def _days_text(days) -> str:
+        if days is None:
+            return "剩余天数未知"
+        days = int(days)
+        if days < 0:
+            return f"已过期 {-days} 天"
+        return "今天到期" if days == 0 else f"剩余 {days} 天"
 
     def build_text_summary(self) -> str:
         s = self.collect_stats()

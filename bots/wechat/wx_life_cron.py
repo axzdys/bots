@@ -2,8 +2,9 @@
 import re
 from datetime import date, timedelta
 
-from core.bus import BaseBot
 from core.utils import add_months, parse_cn_date, truncate
+from .wx_base import WxBot
+from .wx_ui import extract_reminder
 
 WEEK_CN = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
 
@@ -27,10 +28,9 @@ def next_occurrence(kind: str, today: date, weekday: int | None = None, monthday
     return None
 
 
-class WxLifeCron(BaseBot):
+class WxLifeCron(WxBot):
     bot_id = "wx-life-cron"
     name = "生活提醒管家"
-    platform = "wechat"
     description = "周期/一次性提醒、打卡、顺延"
     help_text = (
         "⏰ 生活提醒：\n"
@@ -44,10 +44,27 @@ class WxLifeCron(BaseBot):
     )
 
     def handle(self, msg):
-        text = (msg.text or "").strip()
-        low = text.lower()
+        raw = (msg.text or "").strip()
+        text = self.parse_spoken(raw)
+        low = raw.lower()
         if low in ("/help", "帮助", "/start"):
             return [self.reply_text(self.help_text)]
+
+        # ---- 口语化入口（优先于字面前缀）----
+        # 「提醒我明天下午三点交房租」「别忘了周五还信用卡」
+        # 必须放在 startswith("提醒") 之前，否则口语句会被当成规范指令解析，
+        # 结果标题里留下「我明天下午三点交房租」这种带主语的碎片。
+        spoken = extract_reminder(raw)
+        if spoken and not raw.startswith(("提醒 ", "提醒每", "提醒周", "提醒月", "提醒2")):
+            time_part, body = spoken
+            from core.utils import parse_cn_date
+            d = parse_cn_date(time_part) if time_part else None
+            if d:
+                return [self._add_reminder(f"{d.isoformat()} {body}")]
+            if time_part:
+                return [self._add_reminder(f"{time_part} {body}")]
+            return [self._add_reminder(body)]
+
         if text.startswith("提醒"):
             return [self._add_reminder(text[2:].strip())]
         if text.startswith("打卡"):
@@ -56,6 +73,11 @@ class WxLifeCron(BaseBot):
             return [self._postpone(text[2:].strip())]
         if text.startswith("清单") or low.startswith("/list"):
             return [self.reply_text(self.list_reminders())]
+
+        # 「每天健身」「每周一写周报」——省掉「提醒」二字
+        m = re.match(r"^(每天|每周[一二三四五六日天]|每月\d{1,2}号?)\s*(.+)$", text)
+        if m:
+            return [self._add_reminder(f"{m.group(1)} {m.group(2)}")]
         return [self.reply_text("未识别指令。\n" + self.help_text)]
 
     # ------------------------------------------------------------ 新建

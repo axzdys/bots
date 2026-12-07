@@ -7,11 +7,12 @@
 3. 断点续传队列（SQLite 持久化状态机）、单条间隔限流、FLOOD_WAIT/429
    自动退避、失败重试，支持 /status /pause /resume /retry_failed 控制指令。
 """
-from core.bus import BaseBot
 from core.config import env_float, env_str
 from core.queue import RelayQueue
 from .download_bridge import DownloadBridge
 from .export_parser import ExportPackage, apply_filter, filter_from_expr, to_queue_items
+from .tg_base import TgBot
+from .tg_ui import split_message
 
 DEFAULT_EXPORT_DIR = "samples/export_package"
 
@@ -47,12 +48,25 @@ def make_simulated_sender(db):
     return send
 
 
-class TgRestrictedRelay(BaseBot):
+class TgRestrictedRelay(TgBot):
     bot_id = "tg-restricted-relay"
     name = "受限频道转发器"
-    platform = "telegram"
     description = "导出包解析筛选、下载器桥接、断点续传批量转发"
     help_text = HELP
+    # 自己认的触发词（路由层据此判断聚合时该模块能否参与）
+    handles_ = ("/status", "队列状态", "暂停", "恢复", "重试失败", "断点恢复",
+                "处理", "预览", "入队", "本地入队", "下载", "清空队列")
+    commands = [
+        ("status", "转发队列状态"),
+        ("preview", "预览导出包内容"),
+        ("enqueue", "按筛选条件入队"),
+        ("run", "处理一批转发任务"),
+        ("pause", "暂停转发队列"),
+        ("resume", "恢复转发队列"),
+        ("retry_failed", "重试全部失败任务"),
+        ("recover", "断点恢复中断任务"),
+        ("clear", "清空队列"),
+    ]
 
     def __init__(self, db, bus=None, cfg: dict | None = None):
         super().__init__(db, bus, cfg)
@@ -77,38 +91,119 @@ class TgRestrictedRelay(BaseBot):
     def handle(self, msg):
         text = (msg.text or "").strip()
         low = text.lower()
-        if low in ("/help", "帮助", "/start"):
-            return [self.reply_text(HELP)]
-        if low.startswith("/status") or text.startswith("队列状态"):
-            return [self.reply_text(self._fmt_status())]
-        if low.startswith("/pause") or text.startswith("暂停"):
+
+        # 命令优先：/status 与 /status@my_bot 都要命中（群聊标准形式）
+        arg = self.cmd_arg(text, "/status")
+        if arg is not None or text.startswith("队列状态"):
+            return [self._status_reply()]
+
+        if self.cmd_is(text, "/pause") or text.startswith("暂停"):
             self.queue.pause()
             return [self.reply_text("⏸️ 队列已暂停（断点已持久化）。使用 /resume 恢复。")]
-        if low.startswith("/resume") or text.startswith("恢复"):
+
+        if self.cmd_is(text, "/resume") or text.startswith("恢复"):
             self.queue.resume()
             return [self.reply_text("▶️ 队列已恢复。")]
-        if low.startswith("/retry_failed") or text.startswith("重试失败"):
+
+        if self.cmd_is(text, "/retry_failed") or text.startswith("重试失败"):
             n = self.queue.retry_failed()
             return [self.reply_text(f"♻️ 已把 {n} 条失败任务重新入队。")]
-        if low.startswith("断点恢复"):
+
+        if self.cmd_is(text, "/recover") or text.startswith("断点恢复"):
             n = self.queue.recover()
             return [self.reply_text(f"🧩 已复位 {n} 条中断任务（processing→pending），继续断点续传。")]
-        if text.startswith("处理") or low.startswith("/run"):
-            n = self._parse_int(text, default=10)
-            summary = self.queue.run_batch(max_n=n)
-            return [self.reply_text(self._fmt_batch(summary))]
+
+        arg = self.cmd_arg(text, "/run")
+        if arg is not None:
+            return [self._batch_reply(self._parse_int(arg, default=10))]
+        if text.startswith("处理"):
+            return [self._batch_reply(self._parse_int(text, default=10))]
+
+        arg = self.cmd_arg(text, "/preview")
+        if arg is not None:
+            return [self.reply_text(self._cmd_preview(expr=arg))]
         if text.startswith("预览"):
             return [self.reply_text(self._cmd_preview(expr=text[2:].strip()))]
+
+        arg = self.cmd_arg(text, "/enqueue")
+        if arg is not None:
+            return [self._cmd_enqueue(expr=arg)]
         if text.startswith("入队"):
-            return [self.reply_text(self._cmd_enqueue(expr=text[2:].strip()))]
+            return [self._cmd_enqueue(expr=text[2:].strip())]
+
+        if self.cmd_is(text, "/clear") or text.startswith("清空队列"):
+            n = self.queue.clear()
+            return [self.reply_text(f"🗑️ 已清空 {n} 条队列任务。")]
+
         if text.startswith("本地入队"):
             return [self.reply_text(self._cmd_local_enqueue(text[4:].strip()))]
         if text.startswith("下载"):
             return [self.reply_text(self._cmd_download(text[2:].strip()))]
-        if text.startswith("清空队列"):
-            n = self.queue.clear()
-            return [self.reply_text(f"🗑️ 已清空 {n} 条队列任务。")]
+
+        if self.is_help(text):
+            return [self._help_reply()]
         return [self.reply_text("未识别指令。发送「帮助」查看指令列表。\n\n" + self._fmt_status())]
+
+    # ------------------------------------------------------------ 带键盘的回复
+    def _help_reply(self):
+        """帮助 + 命令菜单（对应 Telegram 的 setMyCommands 列表）。"""
+        cmds = self.set_my_commands()
+        menu = "  ".join(f"/{c['command']}" for c in cmds) if cmds else "（无）"
+        kb = self.kb()
+        kb.row("📊 队列状态", {"action": "status"})
+        kb.row("📦 预览导出包", {"action": "preview"})
+        kb.row("➡️ 全部入队", {"action": "enqueue"})
+        return self.reply_kb(f"{self.help_text}\n\n命令菜单：{menu}", kb)
+
+    def _status_reply(self):
+        """队列状态：Telegram 上最典型的「看状态 + 一键操作」场景。"""
+        s = self.queue.stats()
+        kb = self.kb()
+        if s["paused"]:
+            kb.row("▶️ 恢复", {"action": "resume"}, style="success")
+        else:
+            kb.row("▶️ 处理一批", {"action": "run", "n": "10"}, style="primary")
+            kb.row("⏸️ 暂停", {"action": "pause"})
+        if s["failed"]:
+            kb.row("♻️ 重试失败", {"action": "retry_failed"}, style="danger")
+        kb.row("🧩 断点恢复", {"action": "recover"})
+        return self.reply_kb(self._fmt_status(), kb)
+
+    def _batch_reply(self, n: int):
+        summary = self.queue.run_batch(max_n=n)
+        kb = self.kb()
+        kb.row("📊 查看状态", {"action": "status"})
+        if summary.get("failed"):
+            kb.row("♻️ 重试失败", {"action": "retry_failed"}, style="danger")
+        return self.reply_kb(self._fmt_batch(summary), kb)
+
+    # ------------------------------------------------------------ 卡片回调
+    def handle_callback(self, cb: dict, user_name: str = "用户"):
+        """内联键盘回调：把 callback_data 转成对应操作。"""
+        action = cb.get("action") or ""
+        args = cb.get("args") or []
+        if action == "status":
+            return [self._status_reply()]
+        if action == "preview":
+            return [self.reply_text(self._cmd_preview(expr=""))]
+        if action == "enqueue":
+            return [self._cmd_enqueue(expr="")]
+        if action == "run":
+            n = self._parse_int(args[0] if args else "", default=10)
+            return [self._batch_reply(n)]
+        if action == "pause":
+            self.queue.pause()
+            return [self.reply_text("⏸️ 队列已暂停。")]
+        if action == "resume":
+            self.queue.resume()
+            return [self.reply_text("▶️ 队列已恢复。")]
+        if action == "retry_failed":
+            n = self.queue.retry_failed()
+            return [self.reply_text(f"♻️ 已把 {n} 条失败任务重新入队。")]
+        if action == "recover":
+            n = self.queue.recover()
+            return [self.reply_text(f"🧩 已复位 {n} 条中断任务。")]
+        return [self.reply_text("未知操作。")]
 
     # ------------------------------------------------------------ 子命令
     def _cmd_preview(self, expr: str) -> str:
@@ -137,16 +232,16 @@ class TgRestrictedRelay(BaseBot):
         lines.append("发送「入队 " + expr + "」开始转发任务。")
         return "\n".join(lines)
 
-    def _cmd_enqueue(self, expr: str) -> str:
+    def _cmd_enqueue(self, expr: str):
         try:
             pkg = ExportPackage(self.export_dir)
             msgs = pkg.parse()
         except FileNotFoundError as e:
-            return f"❌ {e}"
+            return self.reply_text(f"❌ {e}")
         f = filter_from_expr(expr)
         selected, stats = apply_filter(msgs, f)
         if not selected:
-            return "筛选结果为空，未入队。请调整筛选表达式。"
+            return self.reply_text("筛选结果为空，未入队。请调整筛选表达式。")
         items = to_queue_items(selected, source=str(pkg.root))
         ids = self.queue.enqueue(items)
         lines = [
@@ -156,7 +251,10 @@ class TgRestrictedRelay(BaseBot):
         if stats["missing_count"]:
             lines.append(f"⚠️ 其中 {stats['missing_count']} 条媒体文件缺失，发送时将标记 skipped")
         lines.append("发送「处理 10」开始模拟发送。")
-        return "\n".join(lines)
+        kb = self.kb()
+        kb.row("▶️ 立即处理一批", {"action": "run", "n": "10"}, style="primary")
+        kb.row("📊 查看状态", {"action": "status"})
+        return self.reply_kb("\n".join(lines), kb)
 
     def _cmd_local_enqueue(self, directory: str) -> str:
         if not directory:

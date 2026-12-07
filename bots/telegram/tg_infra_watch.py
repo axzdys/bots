@@ -1,18 +1,26 @@
 """tg-infra-watch：主机/脚本/服务静默心跳接收与告警推送，支持 /status 与告警静默。"""
 import time
 
-from core.bus import BaseBot, Outbound
+from core.bus import Outbound
 from core.config import env_int
 from core.utils import now_iso
+from .tg_base import TgBot
 
 LEVELS = ("info", "warn", "critical")
 
 
-class TgInfraWatch(BaseBot):
+class TgInfraWatch(TgBot):
     bot_id = "tg-infra-watch"
     name = "基础设施哨兵"
-    platform = "telegram"
     description = "心跳接收、告警推送、静默管理、状态巡检"
+    handles_ = ("/status", "状态", "心跳", "告警", "静默")
+    commands = [
+        ("status", "主机状态巡检"),
+        ("heartbeat", "上报一次心跳"),
+        ("alert", "推送一条告警"),
+        ("silence", "静默某台主机的告警"),
+        ("help", "查看指令说明"),
+    ]
     help_text = (
         "🛰️ 基础设施哨兵：\n"
         "· 心跳 <host>                上报心跳（脚本 cron 调用）\n"
@@ -62,18 +70,71 @@ class TgInfraWatch(BaseBot):
     def handle(self, msg):
         text = (msg.text or "").strip()
         low = text.lower()
-        if low in ("/help", "帮助", "/start"):
-            return [self.reply_text(self.help_text)]
-        if low.startswith("/status") or text.startswith("状态"):
-            return [self.reply_text(self.status_view())]
-        if text.startswith("心跳") or low.startswith("heartbeat"):
-            arg = text.split(" ", 1)[1].strip() if " " in text else ""
+
+        arg = self.cmd_arg(text, "/status")
+        if arg is not None or text.startswith("状态"):
+            return [self._status_reply()]
+
+        arg = self.cmd_arg(text, "/heartbeat")
+        if arg is not None:
             return [self._heartbeat(arg, msg)]
-        if text.startswith("告警") or low.startswith("alert"):
-            return [self._alert(text, msg)]
+        if text.startswith("心跳"):
+            return [self._heartbeat(text[2:].strip(), msg)]
+
+        arg = self.cmd_arg(text, "/alert")
+        if arg is not None:
+            return [self._alert(arg, msg)]
+        if text.startswith("告警"):
+            return [self._alert(text[2:].strip(), msg)]
+
+        arg = self.cmd_arg(text, "/silence")
+        if arg is not None:
+            return [self._silence_cmd(arg)]
         if text.startswith("静默"):
             return [self._silence_cmd(text[2:].strip())]
+
+        if self.is_help(text):
+            return [self._help_reply()]
         return [self.reply_text("未识别指令。\n" + self.help_text)]
+
+    # ------------------------------------------------------------ 带键盘的回复
+    def _help_reply(self):
+        cmds = self.set_my_commands()
+        menu = "  ".join(f"/{c['command']}" for c in cmds) if cmds else "（无）"
+        kb = self.kb()
+        kb.row("🛰️ 状态巡检", {"action": "status"}, style="primary")
+        return self.reply_kb(f"{self.help_text}\n\n命令菜单：{menu}", kb)
+
+    def _status_reply(self):
+        """状态巡检：每台主机挂「静默 1 小时」按钮，失联主机一键处理。"""
+        hosts = self._hosts()
+        if not hosts:
+            kb = self.kb()
+            kb.row("💓 上报心跳", {"action": "heartbeat"})
+            return self.reply_kb("暂无心跳数据。", kb)
+        kb = self.kb()
+        for h in hosts:
+            kb.row(f"🔇 静默 {h}", {"action": "silence", "host": h})
+        kb.row("🛰️ 刷新状态", {"action": "status"}, style="primary")
+        return self.reply_kb(self.status_view(), kb)
+
+    # ------------------------------------------------------------ 卡片回调
+    def handle_callback(self, cb: dict, user_name: str = "用户"):
+        action = cb.get("action") or ""
+        args = cb.get("args") or []
+        if action == "status":
+            return [self._status_reply()]
+        if action == "silence":
+            host = args[0] if args else ""
+            if not host:
+                return [self.reply_text("用法：静默 <host> [分钟]")]
+            self.silence(host, self.silence_default_min)
+            kb = self.kb()
+            kb.row("🛰️ 状态巡检", {"action": "status"})
+            return self.reply_kb(f"🔇 已静默 {host} {self.silence_default_min} 分钟（期间告警只记录不推送）。", kb)
+        if action == "heartbeat":
+            return [self.reply_text("请发送：心跳 <host>")]
+        return [self.reply_text("未知操作。")]
 
     def _heartbeat(self, host: str, msg) -> Outbound:
         if not host:
@@ -81,8 +142,7 @@ class TgInfraWatch(BaseBot):
         self.db.add_record(self.bot_id, "heartbeat", {"host": host, "source": msg.user_name, "note": "manual"})
         return self.reply_text(f"💓 已记录 {host} 心跳。")
 
-    def _alert(self, text: str, msg) -> Outbound:
-        body = text.split(" ", 1)[1].strip() if " " in text else ""
+    def _alert(self, body: str, msg):
         parts = body.split()
         if not parts:
             return self.reply_text("用法：告警 <host> <内容> [info|warn|critical]")

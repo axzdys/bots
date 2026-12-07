@@ -10,9 +10,10 @@ from email.utils import parsedate_to_datetime
 from urllib import request as urlrequest
 from urllib.error import URLError
 
-from core.bus import BaseBot, Outbound
+from core.bus import Outbound
 from core.config import env_int
 from core.utils import now_iso, truncate
+from .tg_base import TgBot
 
 
 def parse_feed(xml_text: str) -> list[dict]:
@@ -66,10 +67,9 @@ def parse_feed(xml_text: str) -> list[dict]:
     return items
 
 
-class TgRssMonitor(BaseBot):
+class TgRssMonitor(TgBot):
     bot_id = "tg-rss-monitor"
     name = "RSS 订阅监控"
-    platform = "telegram"
     description = "订阅信息源 + 关键词过滤 + 抓取去重推送"
     help_text = (
         "📡 RSS 监控指令：\n"
@@ -78,6 +78,13 @@ class TgRssMonitor(BaseBot):
         "· 订阅列表            查看订阅源\n"
         "· 抓取                立即抓取全部订阅（去重 + 高优推送）"
     )
+    commands = [
+        ("subscribe", "订阅一个信息源"),
+        ("unsubscribe", "取消订阅"),
+        ("feeds", "查看订阅列表"),
+        ("fetch", "立即抓取全部订阅"),
+        ("help", "查看指令说明"),
+    ]
 
     def __init__(self, db, bus=None, cfg: dict | None = None):
         super().__init__(db, bus, cfg)
@@ -92,17 +99,103 @@ class TgRssMonitor(BaseBot):
     def handle(self, msg):
         text = (msg.text or "").strip()
         low = text.lower()
-        if low in ("/help", "帮助", "/start"):
-            return [self.reply_text(self.help_text)]
-        if text.startswith("订阅 ") or low.startswith("/subscribe "):
-            return [self._subscribe(text.split(" ", 1)[1].strip())]
+
+        arg = self.cmd_arg(text, "/subscribe")
+        if arg is not None:
+            return [self._subscribe(arg)]
+        if text.startswith("订阅 "):
+            return [self._subscribe(text[3:].strip())]
+
+        arg = self.cmd_arg(text, "/unsubscribe")
+        if arg is not None:
+            return [self._unsubscribe(arg)]
         if text.startswith("退订"):
             return [self._unsubscribe(text[2:].strip())]
-        if text.startswith("订阅列表") or low.startswith("/feeds"):
-            return [self.reply_text(self._list_feeds())]
-        if text.startswith("抓取") or low.startswith("/fetch"):
-            return [self.reply_text("\n".join(self.fetch_all()))]
+
+        arg = self.cmd_arg(text, "/feeds")
+        if arg is not None or text.startswith("订阅列表"):
+            return [self._feeds_reply()]
+
+        arg = self.cmd_arg(text, "/fetch")
+        if arg is not None or text.startswith("抓取"):
+            return [self._fetch_reply()]
+
+        if self.is_help(text):
+            return [self._help_reply()]
         return [self.reply_text("未识别指令。\n" + self.help_text)]
+
+    # ------------------------------------------------------------ 带键盘的回复
+    def _help_reply(self):
+        cmds = self.set_my_commands()
+        menu = "  ".join(f"/{c['command']}" for c in cmds) if cmds else "（无）"
+        kb = self.kb()
+        kb.row("📡 订阅列表", {"action": "feeds"})
+        kb.row("🔄 立即抓取", {"action": "fetch"}, style="primary")
+        return self.reply_kb(f"{self.help_text}\n\n命令菜单：{menu}", kb)
+
+    def _feeds_reply(self):
+        """订阅列表：每个源挂「抓取 / 退订」按钮。"""
+        feeds = self._feeds()
+        if not feeds:
+            kb = self.kb()
+            kb.row("➕ 添加订阅", {"action": "subscribe"})
+            return self.reply_kb("暂无订阅。用「订阅 <url> [关键词]」添加。", kb)
+        lines = ["📡 订阅列表："]
+        kb = self.kb()
+        for f in feeds:
+            kws = f"，关键词：{'、'.join(f['data']['keywords'])}" if f["data"]["keywords"] else ""
+            lines.append(f"  #{f['id']} {f['data']['url']}{kws}")
+            kb.row(f"🔄 抓取 #{f['id']}", {"action": "fetch_one", "id": str(f["id"])},
+                   f"🗑️ 退订 #{f['id']}", {"action": "unsubscribe", "id": str(f["id"])})
+        kb.row("🔄 全部抓取", {"action": "fetch"}, style="primary")
+        return self.reply_kb("\n".join(lines), kb)
+
+    def _fetch_reply(self):
+        """抓取结果：命中关键词的条目高亮，并给出跳转按钮。"""
+        outputs = self.fetch_all()
+        text = "\n\n".join(outputs)
+        kb = self.kb()
+        kb.row("📡 订阅列表", {"action": "feeds"})
+        kb.row("🔄 再次抓取", {"action": "fetch"})
+        return self.reply_kb(text, kb)
+
+    # ------------------------------------------------------------ 卡片回调
+    def handle_callback(self, cb: dict, user_name: str = "用户"):
+        action = cb.get("action") or ""
+        args = cb.get("args") or []
+        if action == "feeds":
+            return [self._feeds_reply()]
+        if action == "fetch":
+            return [self._fetch_reply()]
+        if action == "fetch_one":
+            rid = args[0] if args else ""
+            feed = next((f for f in self._feeds() if str(f["id"]) == rid), None)
+            if not feed:
+                return [self.reply_text("订阅不存在。")]
+            items, err = self._fetch_one(feed)
+            if err:
+                return [self.reply_text(f"⚠️ 抓取失败：{err}")]
+            new = [it for it in items if it.get("id") and not self.db.get_kv(f"rss_seen:{feed['id']}:{it['id']}")]
+            for it in new:
+                self.db.set_kv(f"rss_seen:{feed['id']}:{it['id']}", now_iso())
+            if not new:
+                return [self.reply_text(f"✅ {feed['data']['url']} 无新条目。")]
+            lines = [f"📰 {feed['data']['url']} 新增 {len(new)} 条："]
+            for it in new[:5]:
+                lines.append(f"  · {truncate(it['title'], 50)}")
+            kb = self.kb()
+            kb.row("📡 订阅列表", {"action": "feeds"})
+            return self.reply_kb("\n".join(lines), kb)
+        if action == "unsubscribe":
+            rid = args[0] if args else ""
+            for f in self._feeds():
+                if str(f["id"]) == rid:
+                    self.db.delete_record(f["id"])
+                    return [self._feeds_reply()]
+            return [self.reply_text("未找到该订阅。")]
+        if action == "subscribe":
+            return [self.reply_text("请发送：订阅 https://example.com/feed.xml 关键词1,关键词2")]
+        return [self.reply_text("未知操作。")]
 
     # ------------------------------------------------------------ 订阅管理
     def _subscribe(self, arg: str) -> Outbound:
@@ -117,7 +210,10 @@ class TgRssMonitor(BaseBot):
                 return self.reply_text(f"该源已订阅（#{f['id']}）。")
         fid = self.db.add_record(self.bot_id, "feed", {"url": url, "keywords": keywords})
         kws = f"，关键词过滤：{'、'.join(keywords)}" if keywords else ""
-        return self.reply_text(f"✅ 已订阅 #{fid} {url}{kws}\n发送「抓取」立即拉取一次。")
+        kb = self.kb()
+        kb.row("🔄 立即抓取", {"action": "fetch"}, style="primary")
+        kb.row("📡 订阅列表", {"action": "feeds"})
+        return self.reply_kb(f"✅ 已订阅 #{fid} {url}{kws}\n点「立即抓取」拉一次，或发送「抓取」。", kb)
 
     def _unsubscribe(self, arg: str) -> Outbound:
         for f in self._feeds():

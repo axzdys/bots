@@ -2,8 +2,8 @@
 import re
 from datetime import date, timedelta
 
-from core.bus import BaseBot
 from core.utils import extract_priority, is_water_post, parse_cn_date, truncate
+from .wx_base import WxBot
 
 ACTION_VERB_RE = re.compile(
     r"(完成|提交|发送|发出|回复|跟进|上线|部署|发布|确认|整理|检查|评审|review|发版|准备|采购|预约|报名|联系|审批|同步|写|修复|更新|参加|开会)", re.I
@@ -11,10 +11,9 @@ ACTION_VERB_RE = re.compile(
 TODO_HINT_RE = re.compile(r"(待办|需要|记得|别忘|务必|麻烦|请|帮忙|todo|task)", re.I)
 
 
-class WxWorkCopilot(BaseBot):
+class WxWorkCopilot(WxBot):
     bot_id = "wx-work-copilot"
     name = "工作待办管家"
-    platform = "wechat"
     description = "从聊天文本提取待办/截止/优先级，早晚简报"
     help_text = (
         "📋 工作待办管家：直接粘贴聊天记录自动提取待办（识别截止时间与优先级）。\n"
@@ -54,8 +53,10 @@ class WxWorkCopilot(BaseBot):
 
     # ------------------------------------------------------------ 指令
     def handle(self, msg):
-        text = (msg.text or "").strip()
-        low = text.lower()
+        raw = (msg.text or "").strip()
+        # 口语归一化：把「帮我查一下XX」还原成「XX」，让下面的匹配能命中
+        text = self.parse_spoken(raw)
+        low = raw.lower()
         if low in ("/help", "帮助", "/start"):
             return [self.reply_text(self.help_text)]
         if low.startswith("/todo") or text.startswith("待办列表"):
