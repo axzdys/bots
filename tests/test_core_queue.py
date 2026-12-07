@@ -162,6 +162,48 @@ class TestRelayQueue(unittest.TestCase):
             self.assertEqual(q2.stats()["total"], 2)
             db2.close()
 
+    def test_enqueue_dedupe_by_source_and_msg_id(self):
+        """重复点「入队」不应产生重复任务（按 source + msg_id 去重）。"""
+        q = self.make_q(sender=FlakySender())
+        items = [
+            {"source": "export", "msg_id": 11, "sort_key": 1, "text": "a"},
+            {"source": "export", "msg_id": 12, "sort_key": 2, "text": "b"},
+        ]
+        self.assertEqual(len(q.enqueue(items)), 2)
+        self.assertEqual(q.enqueue(items), [])  # 同批再次入队 -> 全部跳过
+        self.assertEqual(q.stats()["total"], 2)
+        # 不同 source 的同号消息算不同任务
+        self.assertEqual(len(q.enqueue([{"source": "other", "msg_id": 11, "text": "c"}])), 1)
+        # 无 msg_id 的本地文件不参与去重
+        local = [{"source": "", "msg_id": "", "text": "local-a"}]
+        self.assertEqual(len(q.enqueue(local)), 1)
+        self.assertEqual(len(q.enqueue(local)), 1)
+
+    def test_clear_finished_keeps_pending(self):
+        q = self.make_q(sender=FlakySender())
+        q.enqueue([
+            {"msg_id": 1, "text": "ok", "sort_key": 1},
+            {"msg_id": 2, "text": "", "media_type": "video", "media_path": "gone.mp4", "media_exists": False},
+            {"msg_id": 3, "text": "later", "sort_key": 3},
+        ])
+        q.run_batch(max_n=2)  # 1 done, 2 skipped, 3 未处理
+        self.assertEqual(q.stats()["done"], 1)
+        self.assertEqual(q.stats()["skipped"], 1)
+        self.assertEqual(q.clear_finished(), 2)
+        self.assertEqual(q.stats()["total"], 1)
+        self.assertEqual(q.stats()["pending"], 1)
+
+    def test_run_batch_respects_interval_budget(self):
+        """单条间隔必须完整生效；单批等待预算用尽时把任务放回 pending。"""
+        q = RelayQueue(self.db, sender=FlakySender(), interval_sec=0.2, max_retries=3, backoff_base=0)
+        q.enqueue([{"msg_id": i, "sort_key": i, "text": str(i)} for i in range(1, 6)])
+        summary = q.run_batch(max_n=10, max_wait_sec=0.5)
+        # 0.2s 间隔 + 0.5s 预算 -> 最多发 3 条，其余仍在 pending，不会丢
+        self.assertGreaterEqual(summary["sent"], 2)
+        self.assertLessEqual(summary["sent"], 4)
+        self.assertEqual(q.stats()["done"] + q.stats()["pending"], 5)
+        self.assertEqual(q.stats()["processing"], 0)  # 未处理任务不得卡在 processing
+
 
 if __name__ == "__main__":
     unittest.main()

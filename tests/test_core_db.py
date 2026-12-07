@@ -84,6 +84,59 @@ class TestDatabase(unittest.TestCase):
             self.assertEqual(len(db2.search_records("b", "持久化")), 1)
             db2.close()
 
+    def test_concurrent_reads_are_thread_safe(self):
+        """Web 控制台是多线程的，共享连接并发读必须不报错（回归：曾出现 InterfaceError）。"""
+        import threading
+
+        for i in range(100):
+            self.db.add_record("wx-work-copilot", "todo", {"i": i}, raw_text=f"并发记录 {i}")
+        errors: list[str] = []
+
+        def worker():
+            try:
+                for _ in range(60):
+                    self.db.find_records("wx-work-copilot", limit=30)
+                    self.db.search_records("wx-work-copilot", "并发", limit=10)
+                    self.db.count_records("wx-work-copilot")
+                    self.db.list_audit(5)
+                    self.db.count_audit()
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{type(e).__name__}: {e}")
+
+        threads = [threading.Thread(target=worker) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(self.db.count_records("wx-work-copilot"), 100)
+
+    def test_count_records_scoped(self):
+        self.db.add_record("a", "x", {})
+        self.db.add_record("a", "y", {})
+        self.db.add_record("b", "x", {})
+        self.assertEqual(self.db.count_records(), 3)
+        self.assertEqual(self.db.count_records(bot="a"), 2)
+        self.assertEqual(self.db.count_records(bot="a", type="x"), 1)
+        self.assertEqual(self.db.count_records(bot="missing"), 0)
+
+    def test_invalid_order_and_filter_rejected(self):
+        """order / filters 会拼进 SQL，必须拒绝非法标识符。"""
+        with self.assertRaises(ValueError):
+            self.db.find_records(order="id DESC; DROP TABLE records")
+        with self.assertRaises(ValueError):
+            self.db.find_records(filters={"x') OR 1=1 --": "v"})
+        # 合法写法仍然可用
+        self.assertEqual(self.db.find_records(order="id ASC"), [])
+        self.assertEqual(self.db.find_records(order="created_at DESC, id ASC"), [])
+
+    def test_like_wildcards_are_literal(self):
+        self.db.add_record("b", "t", {}, raw_text="100% 完成")
+        self.db.add_record("b", "t", {}, raw_text="普通记录")
+        # 下划线/百分号按字面匹配，不能当通配符匹配所有记录
+        self.assertEqual(len(self.db.search_records("b", "%")), 1)
+        self.assertEqual(len(self.db.search_records("b", "_")), 0)
+
 
 if __name__ == "__main__":
     unittest.main()

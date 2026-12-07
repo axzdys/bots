@@ -59,7 +59,11 @@ class TestWorkCopilot(unittest.TestCase):
         self.assertEqual(due_map[new_reg][1], "P0")
         self.assertEqual(due_map[new_reg][0], (self.today + timedelta(days=1)).isoformat())
         report = next(t for t in due_map if "复盘" in t)
-        self.assertEqual(due_map[report][0], "2026-12-25")
+        # 「12月25日」解析为今年；若已过则顺延到明年（与 parse_cn_date 规则一致）
+        expect = date(self.today.year, 12, 25)
+        if expect < self.today:
+            expect = date(self.today.year + 1, 12, 25)
+        self.assertEqual(due_map[report][0], expect.isoformat())
 
     def test_list_done_cancel_and_brief(self):
         chat = "紧急：今晚 8 点前提交周报\n记得预约下周三的会议室"
@@ -93,9 +97,15 @@ class TestSocialCrm(unittest.TestCase):
         self.assertIn("12-01", prof)
         self.assertIn("咖啡、摄影", prof)
         self.assertIn("大学室友", prof)
-        # 距生日天数正确（12-01 与今天 11-20 相差 11 天）
-        d, n = next_birthday("12-01", self.today)
-        self.assertEqual(n, 11)
+        # 距生日天数：用相对日期验证算法，不写死「今天」
+        mmdd = (self.today + timedelta(days=3)).strftime("%m-%d")
+        d, n = next_birthday(mmdd, self.today)
+        self.assertEqual(n, 3)
+        self.assertEqual((d - self.today).days, n)
+        # 已过去的生日应自动滚到明年
+        past_mmdd = (self.today - timedelta(days=2)).strftime("%m-%d")
+        _, n_next = next_birthday(past_mmdd, self.today)
+        self.assertGreater(n_next, 300)
 
     def test_borrow_return_overdue(self):
         self.w.send("wx-social-crm", "好友添加 张三 喜好=阅读")
@@ -116,14 +126,15 @@ class TestSocialCrm(unittest.TestCase):
         self.assertIn("到期未还", rem)
 
     def test_memo_and_birthday_reminder(self):
-        # 生日 11 天内（12-01）
-        self.w.send("wx-social-crm", "好友添加 王五 生日12-01 喜好=骑行")
-        self.w.send("wx-social-crm", "备忘 约饭 王五 下周五")
+        # 生日 10 天后、备忘 3 天后：均在提醒窗口内（生日 ≤14 天 / 备忘 ≤7 天）
+        soon_birthday = (self.today + timedelta(days=10)).strftime("%m-%d")
+        self.w.send("wx-social-crm", f"好友添加 王五 生日{soon_birthday} 喜好=骑行")
+        self.w.send("wx-social-crm", "备忘 约饭 王五 3天后")
         rem = self.w.send("wx-social-crm", "提醒")[0].text
         self.assertIn("王五 的生日还有", rem)
         self.assertIn("约饭", rem)
         lst = self.w.send("wx-social-crm", "好友列表")[0].text
-        self.assertIn("张三" if "张三" in lst else "王五", lst)
+        self.assertIn("王五", lst)
 
 
 class TestGroupRadar(unittest.TestCase):

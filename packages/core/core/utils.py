@@ -245,6 +245,24 @@ def truncate(s: str, n: int = 60) -> str:
     return s if len(s) <= n else s[: n - 1] + "…"
 
 
+# ---------------------------------------------------------------- @ 提及
+_MENTION_USER_RE = re.compile(r"@_user_\d+")      # 飞书：@ 某人后文本里的占位符
+_MENTION_HEAD_RE = re.compile(r"^@[^\s@]+\s+")    # Telegram / 企微：开头的 @名字
+
+
+def strip_mention(text: str) -> str:
+    """去掉消息中的 @ 提及标记，再交给指令解析。
+
+    飞书群聊里 @ 机器人后，事件文本是 `@_user_1 帮助`；Telegram 是
+    `@my_bot /status`；企业微信是 `@机器人名 帮助`。真实通道接入时应先调用本函数，
+    否则所有指令匹配都会因为前缀而失败。
+    """
+    s = (text or "").strip()
+    s = _MENTION_USER_RE.sub("", s)
+    s = _MENTION_HEAD_RE.sub("", s)
+    return s.strip()
+
+
 def now_iso() -> str:
     from datetime import datetime
 

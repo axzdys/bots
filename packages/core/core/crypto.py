@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import re
 import secrets
+from functools import lru_cache
 
 MAGIC = "ENC:v1:"
 _NONCE_LEN = 16
@@ -28,15 +29,26 @@ class ConfigError(Exception):
     """必要配置缺失。"""
 
 
+@lru_cache(maxsize=8)
+def _derive_keys(master_key: str) -> tuple[bytes, bytes]:
+    """PBKDF2 派生加密密钥与 MAC 密钥。
+
+    100k 次迭代约 140ms，而一个进程内主密钥不会变，因此按主密钥缓存派生结果；
+    否则每构造一个 CryptoBox（每个机器人/每个测试用例）都要重付一次。
+    """
+    mk = master_key.encode("utf-8")
+    enc_key = hashlib.pbkdf2_hmac("sha256", mk, b"botsuite/enc/v1", _KDF_ITER)
+    mac_key = hashlib.pbkdf2_hmac("sha256", mk, b"botsuite/mac/v1", _KDF_ITER)
+    return enc_key, mac_key
+
+
 class CryptoBox:
     """对称加密器：encrypt/decrypt/is_encrypted。"""
 
     def __init__(self, master_key: str):
         if not master_key:
             raise ConfigError("ENCRYPTION_MASTER_KEY 未配置，无法初始化加密模块")
-        mk = master_key.encode("utf-8")
-        self._enc_key = hashlib.pbkdf2_hmac("sha256", mk, b"botsuite/enc/v1", _KDF_ITER)
-        self._mac_key = hashlib.pbkdf2_hmac("sha256", mk, b"botsuite/mac/v1", _KDF_ITER)
+        self._enc_key, self._mac_key = _derive_keys(master_key)
 
     # -- 内部
     def _keystream(self, nonce: bytes, n: int) -> bytes:
@@ -47,8 +59,13 @@ class CryptoBox:
             counter += 1
         return bytes(out[:n])
 
-    def _xor(self, data: bytes, ks: bytes) -> bytes:
-        return bytes(a ^ b for a, b in zip(data, ks))
+    @staticmethod
+    def _xor(data: bytes, ks: bytes) -> bytes:
+        n = len(data)
+        if n == 0:
+            return b""
+        # 大整数一次异或，比逐字节 Python 循环快一个数量级
+        return (int.from_bytes(data, "big") ^ int.from_bytes(ks[:n], "big")).to_bytes(n, "big")
 
     # -- 公开接口
     def encrypt(self, plaintext: str) -> str:

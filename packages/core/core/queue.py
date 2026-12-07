@@ -49,31 +49,46 @@ class RelayQueue:
         self._last_send = 0.0
 
     # ------------------------------------------------ 入队
-    def enqueue(self, items: list[dict]) -> list[int]:
+    def enqueue(self, items: list[dict], dedupe: bool = True) -> list[int]:
+        """批量入队。dedupe=True 时按 (source, msg_id) 跳过已在队列中的同一条消息
+        （failed / done / skipped 均视为已处理，避免重复转发），msg_id 为空的条目不参与去重。"""
         now = now_iso()
         ids: list[int] = []
         with self.db.lock:
-            for it in items:
-                cur = self.db.conn.execute(
-                    "INSERT INTO relay_jobs(source, msg_id, sort_key, text, media_type, media_path,"
-                    " media_exists, status, attempts, flood_count, created_at, updated_at, meta)"
-                    " VALUES(?,?,?,?,?,?,?,?,0,0,?,?,?)",
-                    (
-                        it.get("source", ""),
-                        str(it.get("msg_id", "")),
-                        int(it.get("sort_key", 0)),
-                        it.get("text", "") or "",
-                        it.get("media_type"),
-                        it.get("media_path"),
-                        1 if it.get("media_exists", True) else 0,
-                        "pending",
-                        now,
-                        now,
-                        json.dumps(it.get("meta", {}), ensure_ascii=False),
-                    ),
-                )
-                ids.append(cur.lastrowid)
-            self.db.conn.commit()
+            try:
+                for it in items:
+                    source = it.get("source", "") or ""
+                    msg_id = str(it.get("msg_id", "") or "")
+                    if dedupe and msg_id:
+                        dup = self.db.conn.execute(
+                            "SELECT 1 FROM relay_jobs WHERE source=? AND msg_id=? LIMIT 1",
+                            (source, msg_id),
+                        ).fetchone()
+                        if dup:
+                            continue
+                    cur = self.db.conn.execute(
+                        "INSERT INTO relay_jobs(source, msg_id, sort_key, text, media_type, media_path,"
+                        " media_exists, status, attempts, flood_count, created_at, updated_at, meta)"
+                        " VALUES(?,?,?,?,?,?,?,?,0,0,?,?,?)",
+                        (
+                            source,
+                            msg_id,
+                            int(it.get("sort_key", 0)),
+                            it.get("text", "") or "",
+                            it.get("media_type"),
+                            it.get("media_path"),
+                            1 if it.get("media_exists", True) else 0,
+                            "pending",
+                            now,
+                            now,
+                            json.dumps(it.get("meta", {}), ensure_ascii=False),
+                        ),
+                    )
+                    ids.append(cur.lastrowid)
+                self.db.conn.commit()
+            except Exception:
+                self.db.conn.rollback()
+                raise
         return ids
 
     # ------------------------------------------------ 状态迁移
@@ -101,6 +116,10 @@ class RelayQueue:
             self.db.conn.execute(f"UPDATE relay_jobs SET {cols} WHERE id=?", (*fields.values(), job_id))
             self.db.conn.commit()
 
+    def _release(self, job_id: int) -> None:
+        """把已领取但未处理的任务放回 pending（不污染 last_error）。"""
+        self._update(job_id, status="pending")
+
     def mark_done(self, job_id: int) -> None:
         self._update(job_id, status="done", sent_at=now_iso(), last_error=None)
 
@@ -117,24 +136,33 @@ class RelayQueue:
         self._update(job_id, **fields)
 
     # ------------------------------------------------ 执行
-    def run_batch(self, max_n: int = 50) -> dict:
-        """处理最多 max_n 条任务，返回执行摘要。"""
+    def run_batch(self, max_n: int = 50, max_wait_sec: float | None = None) -> dict:
+        """处理最多 max_n 条任务，返回执行摘要。
+
+        单条之间严格等待 interval_sec（防限流）；max_wait_sec 限制单次调用累计等待
+        时长，超出后把未处理任务放回 pending 并结束本批（避免 HTTP 请求长时间挂起）。
+        """
         summary = {"paused": False, "processed": 0, "sent": 0, "failed": 0, "retried": 0, "skipped": 0, "flood_waits": 0}
         if self.is_paused():
             summary["paused"] = True
             return summary
+        waited = 0.0
         for _ in range(max_n):
             job = self.claim()
             if not job:
                 break
-            summary["processed"] += 1
 
-            # 限流：单条发送最小间隔
+            # 限流：单条发送最小间隔（完整等待，不再截断）
             if self.interval_sec > 0:
                 gap = self.interval_sec - (time.time() - self._last_send)
                 if gap > 0:
-                    time.sleep(min(gap, 0.5))
+                    if max_wait_sec is not None and waited + gap > max_wait_sec:
+                        self._release(job["id"])
+                        break
+                    time.sleep(gap)
+                    waited += gap
             self._last_send = time.time()
+            summary["processed"] += 1
 
             # 媒体缺失 -> 直接跳过（入队前已有预览统计）
             if job.get("media_type") and not job.get("media_exists"):
@@ -211,13 +239,22 @@ class RelayQueue:
             self.db.conn.commit()
             return cur.rowcount
 
+    def clear_finished(self) -> int:
+        """清理已完成/已跳过的终态任务，避免队列表无限增长。"""
+        with self.db.lock:
+            cur = self.db.conn.execute("DELETE FROM relay_jobs WHERE status IN ('done','skipped')")
+            self.db.conn.commit()
+            return cur.rowcount
+
     # ------------------------------------------------ 查询
     def stats(self) -> dict:
-        rows = self.db.conn.execute("SELECT status, COUNT(*) AS n FROM relay_jobs GROUP BY status").fetchall()
+        with self.db.lock:
+            rows = self.db.conn.execute("SELECT status, COUNT(*) AS n FROM relay_jobs GROUP BY status").fetchall()
+            paused = self.db.get_kv(f"{self.kv_prefix}_paused", "0") == "1"
         counts = {s: 0 for s in STATUSES}
         counts.update({r["status"]: r["n"] for r in rows})
         counts["total"] = sum(v for k, v in counts.items() if k != "total")
-        counts["paused"] = self.is_paused()
+        counts["paused"] = paused
         return counts
 
     def list_jobs(self, status: str | None = None, limit: int = 200) -> list[dict]:
@@ -227,9 +264,12 @@ class RelayQueue:
             sql += " WHERE status=?"
             args.append(status)
         sql += " ORDER BY id LIMIT ?"
-        args.append(limit)
-        return [dict(r) for r in self.db.conn.execute(sql, args).fetchall()]
+        args.append(max(1, int(limit)))
+        with self.db.lock:
+            rows = self.db.conn.execute(sql, args).fetchall()
+        return [dict(r) for r in rows]
 
     def get_job(self, job_id: int) -> dict | None:
-        row = self.db.conn.execute("SELECT * FROM relay_jobs WHERE id=?", (job_id,)).fetchone()
+        with self.db.lock:
+            row = self.db.conn.execute("SELECT * FROM relay_jobs WHERE id=?", (job_id,)).fetchone()
         return dict(row) if row else None

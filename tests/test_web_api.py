@@ -8,10 +8,12 @@ import os
 import threading
 import unittest
 import urllib.request
+from datetime import date, timedelta
 from urllib.error import HTTPError
 
 import bootstrap  # noqa: F401
 from console_loader import load_console_server_module
+from core.utils import add_months
 
 _console = load_console_server_module()
 create_server = _console.create_server
@@ -53,7 +55,11 @@ class TestWebAPI(unittest.TestCase):
 
         cls._tmp = tempfile.TemporaryDirectory()
         db_path = os.path.join(cls._tmp.name, "console.db")
-        cls.app, cls.server = create_server(db_path=db_path, fresh=True, port=0)
+        cls.app, cls.server = create_server(
+            db_path=db_path, fresh=True, port=0,
+            # 配置写入临时 .env：跑测试绝不能改到用户真实配置
+            env_file=os.path.join(cls._tmp.name, ".env"),
+        )
         cls.port = cls.app.port
         cls.client = APIClient(f"http://127.0.0.1:{cls.port}")
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
@@ -74,10 +80,12 @@ class TestWebAPI(unittest.TestCase):
         with urllib.request.urlopen(f"http://127.0.0.1:{self.port}/app.js", timeout=5) as resp:
             self.assertIn("appendReplies", resp.read().decode("utf-8"))
 
-    def test_bots_list_14(self):
+    def test_bots_list_all_registered(self):
         data = self.client.get("/api/bots")
         ids = {b["bot_id"] for b in data["bots"]}
-        self.assertEqual(len(data["bots"]), 14)
+        # 不写死总数：扩容时保持通过，但必须无重复、且核心机器人都在
+        self.assertGreaterEqual(len(data["bots"]), 30)
+        self.assertEqual(len(ids), len(data["bots"]))
         for expected in ["wx-work-copilot", "wx-social-crm", "wx-group-radar", "wx-quick-ledger",
                          "wx-file-secretary", "wx-life-cron",
                          "tg-restricted-relay", "tg-omni-collector", "tg-deep-search",
@@ -169,17 +177,19 @@ class TestWebAPI(unittest.TestCase):
         self.assertIn("30天内临期", statuses.values())
         self.assertIn("正常", statuses.values())
 
-        # 新增（触发自动巡检）
+        # 新增（触发自动巡检）；用相对日期，避免测试随时间腐蚀
+        due_soon = (date.today() + timedelta(days=20)).isoformat()
         add = self.client.post("/api/table/%s" % "域名资产表", {"fields": {
-            "域名": "api-test.com", "注册商": "阿里云", "到期日期": "2026-12-01", "续费价格": 60}})
+            "域名": "api-test.com", "注册商": "阿里云", "到期日期": due_soon, "续费价格": 60}})
         self.assertTrue(add["ok"])
         rows2 = self.client.get("/api/table/%s/records" % "域名资产表")
         rec = next(r for r in rows2["records"] if r["fields"]["域名"] == "api-test.com")
-        self.assertEqual(rec["fields"]["预警状态"], "30天内临期")  # 12-01 距今约 11 天
+        self.assertEqual(rec["fields"]["预警状态"], "30天内临期")  # 20 天后到期
         self.assertIsNotNone(rec["fields"]["剩余天数"])
 
         # 更新到期日期 -> 重新巡检
-        self.client.put("/api/table/%s/records/%d" % ("域名资产表", rec["id"]), {"fields": {"到期日期": "2027-06-01"}})
+        due_far = (date.today() + timedelta(days=180)).isoformat()
+        self.client.put("/api/table/%s/records/%d" % ("域名资产表", rec["id"]), {"fields": {"到期日期": due_far}})
         rows3 = self.client.get("/api/table/%s/records" % "域名资产表")
         rec3 = next(r for r in rows3["records"] if r["fields"]["域名"] == "api-test.com")
         self.assertEqual(rec3["fields"]["预警状态"], "正常")
@@ -188,7 +198,7 @@ class TestWebAPI(unittest.TestCase):
         insp = self.client.post("/api/domain/inspect", {})
         self.assertTrue(insp["replies"])
 
-        # 卡片回调：标记已续费（到期日期顺延 12 个月 -> 2028-06-01）
+        # 卡片回调：标记已续费（到期日期顺延 12 个月）
         cb = self.client.post("/api/card/callback", {
             "bot_id": "feishu-domain-guard",
             "value": {"action": "domain_mark_renewed", "record_id": rec3["id"]}})
@@ -196,7 +206,7 @@ class TestWebAPI(unittest.TestCase):
         rows4 = self.client.get("/api/table/%s/records" % "域名资产表")
         rec4 = next(r for r in rows4["records"] if r["fields"]["域名"] == "api-test.com")
         self.assertEqual(rec4["fields"]["预警状态"], "已续费待确认")
-        self.assertEqual(rec4["fields"]["到期日期"], "2028-06-01")
+        self.assertEqual(rec4["fields"]["到期日期"], add_months(date.fromisoformat(due_far), 12).isoformat())
         self.assertGreater(rec4["fields"]["剩余天数"], 300)
 
         # 删除
@@ -332,9 +342,68 @@ class TestWebAPI(unittest.TestCase):
 
         if not existed_before:
             env_path.unlink()  # 测试环境清理
-        # 还原运行时
+        # 还原运行时与环境变量（测试服务用临时 .env，这里清掉进程内残留）
         self.app.rt.relay_queue.interval_sec = 0
         self.app.rt.bots["feishu-domain-guard"].warn_days = 30
+        for k in ("TELEGRAM_MODE", "TG_FORWARD_INTERVAL_SEC", "FEISHU_DOMAIN_WARN_DAYS"):
+            os.environ.pop(k, None)
+
+    def test_config_reveal_only_sensitive(self):
+        """密钥回显：只在用户点「显示」时按需返回明文，且非密钥类一律拒绝。"""
+        token = "123456789:AAF-test-token-value"
+        res = self.client.post("/api/config/save", {"values": {"TELEGRAM_BOT_TOKEN": token}})
+        self.assertTrue(res["ok"])
+
+        got = self.client.get("/api/config/reveal?key=TELEGRAM_BOT_TOKEN")
+        self.assertTrue(got["ok"])
+        self.assertEqual(got["value"], token)
+        self.assertTrue(got["is_set"])
+
+        # 普通字段不需要也不允许走这里
+        with self.assertRaises(HTTPError) as ctx:
+            self.client.get("/api/config/reveal?key=DB_PATH")
+        self.assertEqual(ctx.exception.code, 400)
+        # 未知键
+        with self.assertRaises(HTTPError) as ctx2:
+            self.client.get("/api/config/reveal?key=NO_SUCH_KEY")
+        self.assertEqual(ctx2.exception.code, 400)
+
+        # 审计留痕，但绝不记录明文
+        audit = self.client.get("/api/audit?limit=30")
+        reveals = [a for a in audit["audit"] if a["action"] == "config_reveal"]
+        self.assertTrue(reveals)
+        self.assertNotIn(token, json.dumps(reveals, ensure_ascii=False))
+        os.environ.pop("TELEGRAM_BOT_TOKEN", None)
+
+    def test_ping_boot_id(self):
+        """重启判定依赖 generation（进程内重建）/ boot_id（换进程）的变化。"""
+        p = self.client.get("/api/ping")
+        self.assertTrue(p["ok"])
+        self.assertTrue(p["boot_id"])
+        self.assertIn("generation", p)
+        self.assertEqual(p["boot_id"], self.client.get("/api/ping")["boot_id"])
+
+    def test_every_bot_has_actions(self):
+        """每个机器人都要有按钮化动作，否则对话页的操作面板是空的。"""
+        bots = self.client.get("/api/bots")["bots"]
+        missing = [b["bot_id"] for b in bots if not b.get("actions")]
+        self.assertEqual(missing, [], "缺少操作面板定义")
+
+    def test_action_templates_match_fields(self):
+        """动作模板里的 {占位符} 必须与 fields 一一对应，否则拼出来的指令会残缺。"""
+        import re
+
+        bots = self.client.get("/api/bots")["bots"]
+        problems = []
+        for b in bots:
+            for a in b.get("actions") or []:
+                keys = {f["key"] for f in a.get("fields") or []}
+                holders = set(re.findall(r"\{(\w+)\}", a.get("template", "")))
+                if holders != keys:
+                    problems.append(f"{b['bot_id']}/{a['label']}: 模板{holders} 字段{keys}")
+                if not a.get("label") or not a.get("template"):
+                    problems.append(f"{b['bot_id']}: 动作缺少 label/template")
+        self.assertEqual(problems, [])
 
     def test_config_save_invalid_select(self):
         res = self.client.post("/api/config/save", {"values": {"FEISHU_MODE": "不存在的模式"}})
@@ -343,7 +412,7 @@ class TestWebAPI(unittest.TestCase):
 
     def test_overview_stats(self):
         s = self.client.get("/api/overview/stats")
-        self.assertEqual(len(s["bots"]), 14)
+        self.assertGreaterEqual(len(s["bots"]), 30)
         self.assertIn("queue", s)
         self.assertIn("域名资产表", s["tables"])
         self.assertGreater(s["tables"]["域名资产表"], 0)

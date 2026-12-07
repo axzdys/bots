@@ -264,8 +264,13 @@ class TestVaultSync(unittest.TestCase):
         out = self.w.send("feishu-vault-sync", "录入账号 平台=X 分类=不存在的分类")[0].text
         self.assertIn("录入失败", out)
         self._add()
-        lst = self.w.send("feishu-vault-sync", "账号列表 开发运维")[0].text
-        self.assertIn("GitHub", lst)
+        outs = self.w.send("feishu-vault-sync", "账号列表 开发运维")
+        self.assertEqual(outs[0].kind, "card", "账号列表应返回卡片")
+        blob = json.dumps(outs[0].card, ensure_ascii=False)
+        self.assertIn("GitHub", blob)
+        # 列表卡片应带列头与脱敏账号
+        self.assertIn("平台", blob)
+        self.assertIn("2FA", blob)
 
 
 class TestBitableReporter(unittest.TestCase):
@@ -311,9 +316,14 @@ class TestBitableReporter(unittest.TestCase):
         self.assertEqual(card["schema"], "2.0")
         self.assertIn("巡检周报", card["header"]["title"]["content"])
         blob = json.dumps(card, ensure_ascii=False)
-        self.assertIn("年度续费金额预估", blob)
+        self.assertIn("年度续费预估", blob)
         self.assertIn("未开启 2FA", blob)
         self.assertIn("295", blob)
+        # 新结构：分栏指标 + markdown 表格 + 折叠明细
+        tags = [e.get("tag") for e in card["elements"]]
+        self.assertIn("column_set", tags)
+        self.assertIn("collapsible_panel", tags)
+        self.assertTrue(any("| 状态 | 数量 |" in (e.get("content") or "") for e in card["elements"]))
         # 卡片按钮可触发回调刷新
         actions = [e for e in card["elements"] if e.get("tag") == "action"]
         self.assertTrue(actions)

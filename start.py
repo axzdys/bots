@@ -17,6 +17,31 @@ from console_loader import load_console_server_module  # noqa: E402
 
 _console = load_console_server_module()
 create_server = _console.create_server
+serve_with_restart = _console.serve_with_restart
+
+
+def _check_optional_deps():
+    """启动前自检可选依赖，缺了就直说缺什么、怎么装。
+
+    只提示不阻塞：缺 SDK 时飞书通道自动降级，控制台照常可用。
+    之所以把「当前解释器路径」打出来，是因为最常见的坑就是
+    SDK 装到了另一个 Python 里，换个环境启动就报找不到模块。
+    """
+    missing = []
+    try:
+        import lark_oapi  # noqa: F401
+    except ImportError:
+        missing.append("lark-oapi（飞书真实通道 + 多维表格）")
+    if missing:
+        print("-" * 60)
+        print("  ⚠️  可选依赖缺失，以下功能将自动降级：")
+        for m in missing:
+            print(f"       · {m}")
+        print(f"  当前解释器: {sys.executable}")
+        print("  如需真实通道，请在这个解释器下安装：")
+        print(f"      \"{sys.executable}\" -m pip install -r requirements.txt")
+        print("  不装也不影响本地仿真模式。")
+        print("-" * 60)
 
 
 def main():
@@ -26,7 +51,15 @@ def main():
     parser.add_argument("--port", type=int, default=None)
     args = parser.parse_args()
 
-    app, server = create_server(db_path=args.db, fresh=args.fresh, port=args.port)
+    env_file = ROOT / ".env"
+
+    _check_optional_deps()
+
+    def factory(port):
+        # 重启时不能带 --fresh，否则会再清一次库；端口沿用当前实际端口
+        return create_server(db_path=args.db, fresh=False, port=port, env_file=env_file)
+
+    app, server = create_server(db_path=args.db, fresh=args.fresh, port=args.port, env_file=env_file)
     url = f"http://127.0.0.1:{app.port}"
     bots = ", ".join(sorted(app.rt.bots.keys()))
     print("=" * 60)
@@ -37,9 +70,12 @@ def main():
     print("  按 Ctrl+C 停止")
     print("=" * 60)
     try:
-        server.serve_forever()
+        serve_with_restart(app, server, factory)
     except KeyboardInterrupt:
         print("\n已停止。")
+    except OSError:
+        # 点「重启服务」时监听 socket 会被主动关闭，这里属预期流程，不打印堆栈
+        pass
 
 
 if __name__ == "__main__":

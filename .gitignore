@@ -21,3 +21,7 @@ _tmp*
 *.log
 .DS_Store
 Thumbs.db
+
+# AI 工作区数据（含工作记忆与对话记录，不入公开仓库）
+.workbuddy/
+.probe/
