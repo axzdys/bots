@@ -1,0 +1,8 @@
+# 唯一的外部依赖：接真实飞书通道（WS 长连接 + 多维表格读写）时需要。
+# 纯本地仿真模式下不需要装任何东西。
+#
+# 注意：要装到「实际运行 start.py 的那个解释器」里，否则重启后会提示找不到 SDK。
+#   python -m pip install -r requirements.txt
+# 验证：
+#   python -c "import lark_oapi, sys; print(sys.executable)"
+lark-oapi>=1.4.0
