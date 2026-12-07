@@ -3,34 +3,79 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>统一机器人套件 · 本地联调控制台</title>
+<title>统一机器人套件 · 控制台</title>
+<meta name="description" content="微信 × Telegram × 飞书 三平台机器人本地联调控制台">
 <link rel="stylesheet" href="style.css">
-<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🤖</text></svg>">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%234F5BD5' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'><rect width='16' height='12' x='4' y='8' rx='2'/><path d='M12 8V4H8'/><path d='M2 14h2'/><path d='M20 14h2'/><path d='M15 13v2'/><path d='M9 13v2'/></svg>">
+<script>
+/* 主题预置：在首屏绘制前应用，避免深色模式闪白 */
+try {
+  var qs = new URLSearchParams(location.search);
+  var t = qs.get("theme") || localStorage.getItem("bs-theme");
+  if (t === "dark" || t === "light") document.documentElement.setAttribute("data-theme", t);
+} catch (e) {}
+</script>
 </head>
 <body>
-<header class="topbar">
-  <div class="brand">
-    <span class="logo">🤖</span>
-    <div>
-      <div class="title">统一机器人套件 · 本地联调控制台</div>
-      <div class="subtitle">微信 × Telegram × 飞书 ｜ 仿真模式，无需真实 Token</div>
-    </div>
-  </div>
-  <div class="topbar-right">
-    <span class="badge badge-green" id="env-badge">● 仿真环境</span>
-    <div class="dropdown">
-      <button class="btn btn-ghost" id="scheduler-btn">⏱ 定时任务</button>
-      <div class="dropdown-menu" id="scheduler-menu"></div>
-    </div>
-  </div>
-</header>
+<div class="app">
+  <div class="sb-scrim" id="sb-scrim"></div>
 
-<div class="layout">
-  <aside class="sidebar" id="sidebar"></aside>
-  <main class="main" id="main"></main>
+  <aside class="sidebar" id="sidebar">
+    <div class="sb-brand">
+      <span class="sb-logo" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+          <rect width="15" height="11" x="4.5" y="8.5" rx="2.5"/><path d="M12 8.5V4.6H8.6"/>
+          <path d="M2.2 14h2.3"/><path d="M19.5 14h2.3"/><path d="M15 13v2"/><path d="M9 13v2"/>
+        </svg>
+      </span>
+      <div class="sb-brand-text">
+        <span class="sb-title">机器人套件</span>
+        <span class="sb-sub">Bot Suite</span>
+      </div>
+    </div>
+
+    <div class="sb-search">
+      <div class="sb-search-box">
+        <svg class="sb-search-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7.5"/><path d="m21 21-4.2-4.2"/></svg>
+        <input id="sb-search" type="text" placeholder="搜索机器人…" autocomplete="off" spellcheck="false" aria-label="搜索机器人">
+        <kbd id="sb-search-kbd">Ctrl K</kbd>
+      </div>
+    </div>
+
+    <nav class="sb-nav" id="sb-nav" aria-label="主导航"></nav>
+
+    <div class="sb-foot">
+      <div class="sb-env" id="sb-env">
+        <span class="sb-dot" id="sb-dot"></span>
+        <span id="sb-env-text">仿真环境</span>
+      </div>
+      <button class="sb-icon-btn" id="theme-btn" title="切换深色 / 浅色" aria-label="切换主题"></button>
+    </div>
+  </aside>
+
+  <div class="workspace">
+    <header class="topbar">
+      <button class="tb-menu" id="tb-menu" aria-label="打开菜单">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><path d="M3 6h18"/><path d="M3 12h18"/><path d="M3 18h18"/></svg>
+      </button>
+      <div class="crumb" id="crumb"></div>
+      <div class="tb-right">
+        <span class="badge badge-green" id="env-badge"><span class="badge-dot"></span>仿真环境</span>
+        <div class="dropdown">
+          <button class="btn btn-ghost" id="scheduler-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" class="btn-ico"><circle cx="12" cy="12" r="9"/><path d="M12 7.5V12l3 1.8"/></svg>
+            定时任务
+          </button>
+          <div class="dropdown-menu" id="scheduler-menu"></div>
+        </div>
+      </div>
+    </header>
+
+    <main class="main" id="main"></main>
+  </div>
 </div>
 
-<div id="toast-holder"></div>
+<div id="toast-holder" aria-live="polite"></div>
 <div id="modal-holder"></div>
 <script src="app.js"></script>
 </body>

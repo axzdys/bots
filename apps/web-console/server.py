@@ -12,7 +12,9 @@ import os
 import re
 import sys
 import threading
+import time
 import traceback
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
@@ -220,23 +222,441 @@ MIME = {
     ".ico": "image/x-icon",
 }
 
+# 请求体上限：本控制台只接收表单/短消息，2MB 足够，避免超大 body 打爆内存
+MAX_BODY_BYTES = 2 * 1024 * 1024
+# 超限时最多丢弃这么多字节再响应；再多就直接断开（防止被慢速大包拖住）
+MAX_DRAIN_BYTES = 16 * 1024 * 1024
+
+
+class PayloadTooLarge(ValueError):
+    """请求体超过上限（映射为 HTTP 413）。"""
+
+
+# 每次进程启动生成一次：前端据此判断「重启是否真的完成」
+# （若只探测端口是否可连，execv 失败时旧进程仍在，会被误判为重启成功）
+BOOT_ID = uuid.uuid4().hex[:12]
+
+
+# 记录「.env 曾经提供过」的键：只清当前文件里的键不够，用户删掉某项后旧值会残留
+_ENV_KEYS_SEEN: set[str] = set()
+
+
+def _read_env_keys(env_file: Path) -> set[str]:
+    keys: set[str] = set()
+    if env_file.exists():
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            s = line.strip()
+            if s and not s.startswith("#") and "=" in s:
+                keys.add(s.partition("=")[0].strip())
+    return keys
+
+
+def _drop_env_from_file(env_file: Path | None = None) -> list[str]:
+    """把 .env 曾经提供的键从进程环境中移除。
+
+    两个原因：
+    1. bootstrap.load_env() 用 setdefault 语义、execv/重建会继承当前 environ，
+       不清掉旧值就读不到 .env 的新值；
+    2. 用户在 .env 里**删掉**某一项时，如果不按「历史键集合」清理，上一次灌进
+       环境里的旧值会一直生效，表现为「删掉的配置改不掉」。
+    """
+    global _ENV_KEYS_SEEN
+    env_file = env_file or (ROOT / ".env")
+    current = _read_env_keys(env_file)
+    dropped: list[str] = []
+    for key in current | _ENV_KEYS_SEEN:
+        if key and os.environ.pop(key, None) is not None:
+            dropped.append(key)
+    _ENV_KEYS_SEEN = current
+    return dropped
+
+
+def _exec_restart(server=None, env_file: Path | None = None, delay: float = 0.6) -> None:
+    """（保留但不再使用）execv 原地重启。
+
+    Windows 上 execv 派生出的新进程会继承宿主进程的 Job 对象，旧进程退出后宿主
+    （终端/IDE/任务管理器）连带清理新进程，表现为「点了重启服务就挂了」。
+    现在改用 serve_with_restart() 在同一进程内重建，见该函数说明。
+    """
+    time.sleep(delay)
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        _drop_env_from_file(env_file)
+        if server is not None:
+            try:
+                server.server_close()
+            except Exception:  # noqa: BLE001
+                pass
+            time.sleep(0.2)
+        entry = sys.argv[0] if sys.argv else ""
+        script = os.path.abspath(entry) if entry and os.path.exists(entry) else entry
+        rest_args = [a for a in sys.argv[1:] if a != "--fresh"]
+        os.execv(sys.executable, [sys.executable, script, *rest_args])
+    except Exception:  # noqa: BLE001
+        traceback.print_exc()
+
+
+# 每次原地重建 +1：进程内重启 PID 与 BOOT_ID 都不变，前端靠它判断是否已完成
+_GENERATION = 0
+_RESTART_EVENT = threading.Event()
+
+
+def _schedule_restart(server=None, delay: float = 0.25) -> None:
+    """响应发出后停掉监听循环，交给 serve_with_restart 重建运行时。"""
+    def _stop():
+        time.sleep(delay)  # 先把 HTTP 响应写回浏览器
+        _RESTART_EVENT.set()
+        try:
+            if server is not None:
+                server.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+
+    threading.Thread(target=_stop, daemon=True).start()
+
+
+def serve_with_restart(app, server, factory):
+    """可重启的 serve_forever：收到重启请求时重读 .env 并重建 app / server。
+
+    为什么不 execv 换掉自己：Windows 上新进程会继承宿主的 Job 对象，旧进程退出后
+    宿主会连带清理它。原地重建不改 PID，配置、机器人实例、数据库连接全部重来，
+    对用户而言与重启进程等价，但不会脱管。
+
+    factory(port) 接收「当前实际监听端口」，重建时沿用，避免端口漂移导致页面失联
+    （改了 WEB_CONSOLE_PORT 需手动重启）。
+    """
+    global _GENERATION
+    current = (app, server)
+    while True:
+        cur_app, cur_server = current
+        try:
+            cur_server.serve_forever()
+        except KeyboardInterrupt:
+            return current
+        except OSError:
+            pass  # 重启时监听 socket 被主动关闭
+        if not _RESTART_EVENT.is_set():
+            return current
+        _RESTART_EVENT.clear()
+        _GENERATION += 1
+        try:
+            cur_server.server_close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            cur_app.rt.db.close()
+        except Exception:  # noqa: BLE001
+            pass
+        # bootstrap.load_env 是 setdefault 语义：先摘掉旧值，才能读到 .env 的新值
+        env_path = Path(cur_app.ENV_FILE)
+        _drop_env_from_file(env_path)
+        bootstrap.load_env(env_path)
+        current = factory(cur_app.port)
+        new_app, _ = current
+        print(f"[重启] 配置已重新加载，服务地址 http://127.0.0.1:{new_app.port}", flush=True)
+
+
+def _path_int(parts: list[str], idx: int, name: str = "记录 ID") -> int:
+    """安全解析路径中的整数段，缺失/非数字时给出可读的 400 而非 500。"""
+    if len(parts) <= idx:
+        raise ValueError(f"缺少{name}")
+    try:
+        return int(parts[idx])
+    except (TypeError, ValueError):
+        raise ValueError(f"{name}必须是数字") from None
+
 
 class ConsoleApp:
     """应用上下文 + 路由处理（与 HTTP 层解耦，便于测试）。"""
 
-    def __init__(self, db_path: str | None = None, fresh: bool = False):
+    def __init__(self, db_path: str | None = None, fresh: bool = False, env_file: str | Path | None = None):
+        global _ENV_KEYS_SEEN
         if fresh and db_path and Path(db_path).exists():
             Path(db_path).unlink()
+        # 允许注入 .env 路径：测试用临时文件，避免读写用户真实配置
+        if env_file is not None:
+            self.ENV_FILE = Path(env_file)
+        # 记住启动时的 .env 键集合，供重启时清理「已被删掉」的旧值
+        _ENV_KEYS_SEEN |= _read_env_keys(Path(self.ENV_FILE))
+        # 记录「本进程启动时」的接入配置，用于区分「已生效」与「重启后才生效」
+        self._boot_signature = self._access_signature()
         self.rt = build_runtime(db_path=db_path)
         seed_demo(self.rt)
 
+    @staticmethod
+    def _access_signature() -> tuple:
+        """三大平台的接入方式与凭证是否齐全（用于判断配置是否已经在本进程生效）。"""
+        sig = []
+        for p in ("wechat", "telegram", "feishu"):
+            mode = env_str(f"{p.upper()}_MODE", "simulate").lower()
+            if p == "telegram":
+                ready = bool(os.environ.get("TELEGRAM_BOT_TOKEN"))
+            elif p == "feishu":
+                ready = bool(os.environ.get("FEISHU_APP_ID") and os.environ.get("FEISHU_APP_SECRET"))
+            else:
+                ready = bool(os.environ.get("WEWORK_CORP_ID") or os.environ.get("WECHATY_TOKEN"))
+            sig.append((p, mode, ready))
+        return tuple(sig)
+
     # ------------------------------------------------ 机器人
+    def api_feishu_connection(self):
+        """飞书通道连接状态。
+
+        区分几种状态，避免用户只看到一句「连接失败」却不知道原因：
+        - sdk_missing   没装官方 SDK lark-oapi
+        - not_configured  App ID / Secret 没填
+        - disconnected  长连接没起来（飞书后台会显示连接失败）
+        - connected     一切正常
+        """
+        from bots.feishu.feishu_channel import SDK_AVAILABLE, SDK_ERROR
+
+        state = self.rt.feishu_state
+        mode = env_str("FEISHU_MODE", "simulate").lower()
+        app_id = env_str("FEISHU_APP_ID")
+        app_secret = env_str("FEISHU_APP_SECRET")
+
+        info = {
+            "mode": mode,
+            "sdk_available": SDK_AVAILABLE,
+            "sdk_error": SDK_ERROR,
+            "app_id_set": bool(app_id),
+            "app_secret_set": bool(app_secret),
+            "started": bool(state and state.started),
+            "connected": bool(state and state.connected),
+            "error": (state.error if state else ""),
+            "received": state.received if state else 0,
+            "sent": state.sent if state else 0,
+            "bot_name": state.bot_name if state else "",
+            "last_event_at": state.last_event_at if state else None,
+            "log": state.log if state else [],
+            "level": "ok",
+            "text": "",
+        }
+
+        if mode != "openapi":
+            info["level"] = "warn"
+            info["text"] = "当前是本地模拟模式，没有连接飞书。要接真实飞书请把「接入方式」改成 openapi 并重启。"
+        elif not SDK_AVAILABLE:
+            info["level"] = "error"
+            info["text"] = f"未安装官方 SDK lark-oapi：{SDK_ERROR}（安装：pip install lark-oapi）"
+        elif not (app_id and app_secret):
+            info["level"] = "error"
+            info["text"] = "App ID 或 App Secret 没填，请到设置页补全后重启"
+        elif info["connected"]:
+            info["level"] = "ok"
+            info["text"] = "飞书长连接已建立，机器人在线"
+        elif info["started"]:
+            info["level"] = "warn"
+            info["text"] = f"长连接正在建立或重连中：{info['error'] or '等待飞书接入'}"
+        else:
+            info["level"] = "error"
+            info["text"] = f"长连接未启动：{info['error'] or '未知原因'}"
+        return info
+
+    def api_feishu_bitable(self):
+        """多维表格连接诊断。
+
+        区分：本地仿真 / 未配 app_token / 权限未开通 / 表不存在 / 正常。
+        错误信息里带飞书给的权限申请链接，用户点一下就能去开。
+        """
+        from bots.feishu.bitable import BitableEngine
+        from bots.feishu.openapi_bitable import OpenApiBitableEngine
+
+        mode = env_str("FEISHU_MODE", "simulate").lower()
+        engine = self.rt.bitable
+        is_real = isinstance(engine, OpenApiBitableEngine)
+
+        info = {
+            "mode": mode,
+            "engine": "openapi" if is_real else "local",
+            "app_token_set": bool(env_str("FEISHU_BITABLE_APP_TOKEN")),
+            "init_error": self.rt.bitable_error or "",
+            "tables": [],
+            "level": "ok",
+            "text": "",
+        }
+
+        if not is_real:
+            info["level"] = "warn"
+            if self.rt.bitable_error:
+                info["text"] = self.rt.bitable_error
+            else:
+                info["text"] = "当前使用本地仿真表格（数据存在本地 SQLite，不写飞书多维表格）"
+            # 本地表也列出来，便于对照建表（结构与真实模式保持一致）
+            try:
+                info["tables"] = [
+                    {"name": t["name"], "ok": True, "fields": len(t["fields"]), "error": ""}
+                    for t in engine.list_tables()
+                ]
+            except Exception:  # noqa: BLE001
+                pass
+            return info
+
+        # 真实模式：逐表探测
+        names = ["域名资产表", "账号资产表", "合同台账", "设备台账"]
+        ok_count = 0
+        for name in names:
+            entry = {"name": name, "ok": False, "fields": 0, "error": ""}
+            try:
+                t = engine.get_table(name)
+                if t:
+                    entry["ok"] = True
+                    entry["fields"] = len(t["fields"])
+                    ok_count += 1
+                else:
+                    entry["error"] = "表不存在或无权访问"
+            except Exception as e:  # noqa: BLE001
+                entry["error"] = str(e)[:200]
+            info["tables"].append(entry)
+
+        if ok_count:
+            info["level"] = "ok"
+            info["text"] = f"已连接真实多维表格，{ok_count}/{len(names)} 张表可访问"
+        else:
+            info["level"] = "error"
+            first_err = next((t["error"] for t in info["tables"] if t["error"]), "")
+            if engine.last_error_code == 99991672 or "权限" in first_err:
+                info["text"] = ("应用未开通多维表格权限。请到飞书后台「权限管理」"
+                                "添加 bitable:app 后重新发布应用")
+            else:
+                info["text"] = first_err or "无法访问多维表格，请核对 app_token 与 table_id"
+            info["apply_url"] = self._extract_url(engine.last_error)
+        return info
+
+    @staticmethod
+    def _extract_url(text: str) -> str:
+        """从飞书错误信息里抠出权限申请链接。"""
+        s = str(text or "")
+        if "https://" not in s:
+            return ""
+        return s[s.index("https://"):].split()[0].rstrip("，。,.")
+
+    def api_feishu_test(self):
+        """实际调一次飞书 API 验证凭证（不是猜测，是真的连一下）。"""
+        from bots.feishu.feishu_channel import check_credentials
+
+        res = check_credentials(env_str("FEISHU_APP_ID"), env_str("FEISHU_APP_SECRET"))
+        self.rt.db.audit("console", "feishu", "connection_test", res.get("text", "")[:200])
+        return res
+
     def api_bots(self):
+        from bots.actions import actions_for
+
         bots = []
         for b in self.rt.bus.bots.values():
             bots.append({"bot_id": b.bot_id, "name": b.name, "platform": b.platform,
-                         "description": b.description, "help_text": b.help_text})
+                         "description": b.description, "help_text": b.help_text,
+                         # 按钮面板的动作定义（与未来 TG/飞书 按钮共用同一份）
+                         "actions": actions_for(b.bot_id),
+                         # allbot 归属信息：是否启用、是否独立身份
+                         "enabled": self.rt.registry.is_enabled(b.bot_id),
+                         "standalone": self.rt.registry.is_standalone(b.bot_id),
+                         "in_allbot": self.rt.registry.in_allbot(b.bot_id)})
         return {"bots": bots}
+
+    # ------------------------------------------------ allbot 统一入口
+    def api_allbots(self):
+        """各平台的 allbot 入口信息。"""
+        out = []
+        for platform, ab in self.rt.allbots.items():
+            st = next((s for s in self.rt.registry.status() if s["platform"] == platform), {})
+            out.append({
+                "bot_id": ab.bot_id,
+                "name": ab.name,
+                "platform": platform,
+                "description": ab.description,
+                "help_text": ab.help_text(),
+                "token_set": st.get("token_set", False),
+                "member_count": len(self.rt.registry.allbot_members(platform)),
+                "standalone_count": len(self.rt.registry.standalone_members(platform)),
+            })
+        return {"allbots": out}
+
+    def api_allbot_message(self, body):
+        """通过 allbot 入口发一条消息（走完整路由链路）。"""
+        platform = body.get("platform", "telegram")
+        text = body.get("text", "")
+        user = body.get("user_name", "测试用户") or "测试用户"
+        ab = self.rt.allbots.get(platform)
+        if not ab:
+            raise ValueError(f"平台不存在: {platform}")
+        replies = ab.handle(text, user_name=user, chat_id=body.get("chat_id", "allbot"))
+        return {"replies": [r.to_dict() for r in replies]}
+
+    def api_allbot_route(self, body):
+        """只做路由匹配，不执行——用于调试「这句话会交给谁」。"""
+        platform = body.get("platform", "telegram")
+        text = body.get("text", "")
+        result = self.rt.dispatcher.route(platform, text)
+        return {
+            "bot_ids": result.bot_ids,
+            "mode": result.mode,
+            "matched": result.matched,
+            "normalized": result.text,
+            "names": [self.rt.bus.bots[b].name for b in result.bot_ids if b in self.rt.bus.bots],
+        }
+
+    def api_module_switches(self):
+        """模块开关状态一览。"""
+        out = []
+        for bot_id, bot in self.rt.bots.items():
+            out.append({
+                "bot_id": bot_id,
+                "name": bot.name,
+                "platform": bot.platform,
+                "description": bot.description,
+                "enabled": self.rt.registry.is_enabled(bot_id),
+                "standalone": self.rt.registry.is_standalone(bot_id),
+                "in_allbot": self.rt.registry.in_allbot(bot_id),
+                "has_own_token": bool(self.rt.registry.own_token(bot_id)),
+            })
+        return {"modules": out, "status": self.rt.registry.status()}
+
+    def api_module_save(self, body):
+        """保存模块开关与独立 token（立即生效，无需重启）。"""
+        bot_id = body.get("bot_id", "")
+        if not bot_id:
+            raise ValueError("缺少 bot_id")
+        if "enabled" not in body and "own_token" not in body:
+            raise ValueError("没有要保存的内容")
+        enabled = body.get("enabled")
+        if enabled is None:
+            enabled = self.rt.registry.is_enabled(bot_id)
+        # own_token 缺省表示不改动；传空串表示清除（脱离 allbot）
+        own_token = body.get("own_token") if "own_token" in body else None
+        result = self.rt.registry.save(bot_id, bool(enabled), own_token)
+        # 附带最新的 allbot 概览，前端可立即刷新
+        result["status"] = self.rt.registry.status()
+        return result
+
+    def api_module_reset(self, body):
+        """恢复模块为 .env 里的默认值。"""
+        bot_id = body.get("bot_id", "")
+        if not bot_id:
+            raise ValueError("缺少 bot_id")
+        result = self.rt.registry.reset(bot_id)
+        result["status"] = self.rt.registry.status()
+        return result
+
+    def api_telegram_commands(self):
+        """Telegram 命令菜单（setMyCommands 的 payload）。
+
+        真实通道接入时，把这个结果直接 POST 给
+        https://api.telegram.org/bot<TOKEN>/setMyCommands 即可，
+        用户输入 `/` 就能看到命令列表。
+        """
+        out = []
+        for b in self.rt.bus.bots.values():
+            if b.platform != "telegram":
+                continue
+            setter = getattr(b, "set_my_commands", None)
+            if not callable(setter):
+                continue
+            cmds = setter()
+            if cmds:
+                out.append({"bot_id": b.bot_id, "name": b.name, "commands": cmds})
+        return {"bots": out, "total": sum(len(x["commands"]) for x in out)}
 
     def api_message(self, body):
         bot_id = body.get("bot_id", "")
@@ -253,6 +673,10 @@ class ConsoleApp:
         user = body.get("user_name", "测试用户")
         if bot_id not in self.rt.bus.bots:
             raise ValueError(f"机器人不存在: {bot_id}")
+        # Telegram 内联键盘：value = {"action": "tg_callback", "data": "action:args"}
+        if isinstance(value, dict) and value.get("action") == "tg_callback":
+            replies = self.rt.bus.telegram_callback(bot_id, value.get("data", ""), user_name=user)
+            return {"replies": [r.to_dict() for r in replies]}
         replies = self.rt.bus.card_callback(bot_id, value, user_name=user)
         return {"replies": [r.to_dict() for r in replies]}
 
@@ -276,7 +700,8 @@ class ConsoleApp:
         q = self.rt.relay_queue
         if action == "run":
             n = int(body.get("n", 10))
-            return {"summary": q.run_batch(max_n=n)}
+            # 限流等待最多 20 秒，超出部分留给下一批，避免 HTTP 请求长时间挂起
+            return {"summary": q.run_batch(max_n=n, max_wait_sec=20)}
         if action == "pause":
             q.pause()
             return {"ok": True}
@@ -289,13 +714,16 @@ class ConsoleApp:
             return {"recovered": q.recover()}
         if action == "clear":
             return {"cleared": q.clear()}
+        if action == "clear_finished":
+            return {"cleared": q.clear_finished()}
         if action == "enqueue":
             from bots.telegram.export_parser import ExportPackage, apply_filter, filter_from_expr, to_queue_items
 
             pkg = ExportPackage(self.rt.bots["tg-restricted-relay"].export_dir)
             selected, stats = apply_filter(pkg.parse(), filter_from_expr(body.get("expr", "")))
             ids = q.enqueue(to_queue_items(selected, source=str(pkg.root)))
-            return {"enqueued": len(ids)}
+            # 按 (source, msg_id) 去重，重复点击「入队」不会造成重复转发
+            return {"enqueued": len(ids), "duplicates": max(0, len(selected) - len(ids))}
         if action == "enqueue_local":
             result = self.rt.bots["tg-restricted-relay"].bridge.enqueue_local_dir(q, body.get("dir", "./downloads"))
             return {"enqueued": result["enqueued"], "found": result["found"]}
@@ -316,9 +744,7 @@ class ConsoleApp:
         engine = self.rt.bitable
         if table not in {t["name"] for t in engine.list_tables()}:
             raise ValueError(f"表不存在: {table}")
-        rows = engine.list_records(table)
-        if q:
-            rows = engine.find_records(table, keyword=q)
+        rows = engine.find_records(table, keyword=q) if q else engine.list_records(table)
         fields = engine.get_table(table)["fields"]
         # 账号资产表：凭证一律脱敏展示
         masked = []
@@ -478,11 +904,10 @@ class ConsoleApp:
         return {"items": items, "extra": extra, "env_file_exists": self.ENV_FILE.exists()}
 
     # ------------------------------------------------ 可视化配置中心
-    @staticmethod
-    def _read_env_dict() -> dict:
+    def _read_env_dict(self) -> dict:
         env = {}
-        if ConsoleApp.ENV_FILE.exists():
-            for line in ConsoleApp.ENV_FILE.read_text(encoding="utf-8").splitlines():
+        if self.ENV_FILE.exists():
+            for line in self.ENV_FILE.read_text(encoding="utf-8").splitlines():
                 s = line.strip()
                 if not s or s.startswith("#") or "=" not in s:
                     continue
@@ -502,11 +927,18 @@ class ConsoleApp:
         real = [p for p, m in modes.items() if m not in ("simulate", "")]
         missing = [label[p] for p in real if not tokens[p]]
         if not real:
-            level, text = "ok", "当前为本地模拟模式：不需要任何真实 Token，14 个机器人全部功能可直接体验。"
+            total = len(self.rt.bus.bots)
+            level, text = "ok", f"当前为本地模拟模式：不需要任何真实 Token，{total} 个机器人全部功能可直接体验。"
         elif missing:
             level, text = "warn", f"已选择真实接入：{'、'.join(label[p] for p in real)}，但还缺 {'、'.join(missing)} 的 Token/密钥；补全并重启生效，或先切回“本地模拟”继续体验。"
         else:
-            level, text = "ok", f"已配置真实通道：{'、'.join(label[p] for p in real)}（重启控制台后生效）。"
+            # 关键：同样的配置，本进程启动时就有 = 已生效；本次会话刚改的 = 还没生效
+            changed = [p for p in real if (p, modes[p], tokens[p]) not in self._boot_signature]
+            names = "、".join(label[p] for p in real)
+            if changed:
+                level, text = "warn", f"已配置真实通道：{names}（重启控制台后生效）。"
+            else:
+                level, text = "ok", f"已接入真实通道：{names}。"
         return {"modes": modes, "tokens": tokens, "level": level, "text": text}
 
     def api_config_form(self) -> dict:
@@ -642,13 +1074,39 @@ class ConsoleApp:
         elif target == "infra_silence":
             self.rt.bots["tg-infra-watch"].silence_default_min = n
 
+    # ------------------------------------------------ 密钥回显 / 进程重启
+    def api_config_reveal(self, key: str) -> dict:
+        """按需回显已保存的密钥明文。
+
+        普通表单接口永远不回传敏感值（避免随手抓包/日志泄漏），只有用户显式点击
+        「显示」时才走这里；仅限 CONFIG_SCHEMA 中标记 sensitive 的键，并记一条审计。
+        """
+        field = next((f for g in CONFIG_SCHEMA for f in g["fields"] if f["key"] == key), None)
+        if not field:
+            raise ValueError(f"未知配置项: {key}")
+        if not (field.get("sensitive") or field.get("type") == "password"):
+            raise ValueError("该配置项不是密钥类，无需单独回显")
+        value = os.environ.get(key, "")
+        self.rt.db.audit("console", "config", "config_reveal", f"查看密钥明文：{key}")
+        return {"ok": True, "key": key, "value": value, "is_set": bool(value)}
+
+    def api_ping(self) -> dict:
+        """轻量心跳：前端靠 generation（进程内重启）/ boot_id（换进程）判断重启完成。"""
+        return {"ok": True, "boot_id": BOOT_ID, "generation": _GENERATION, "ts": now_iso()}
+
+    def api_system_restart(self) -> dict:
+        """重启控制台运行时：重读 .env，重建机器人与数据库连接，监听端口不变。"""
+        self.rt.db.audit("console", "system", "restart", "用户从设置页触发重启")
+        _schedule_restart(getattr(self, "server", None))
+        return {"ok": True, "restarting": True, "boot_id": BOOT_ID, "generation": _GENERATION}
+
     # ------------------------------------------------ 总览统计
     def api_overview_stats(self) -> dict:
         bots = []
         for b in self.rt.bus.bots.values():
             bots.append({
                 "bot_id": b.bot_id, "name": b.name, "platform": b.platform,
-                "description": b.description, "records": len(self.rt.db.find_records(b.bot_id, limit=1000)),
+                "description": b.description, "records": self.rt.db.count_records(b.bot_id),
             })
         return {
             "bots": bots,
@@ -657,7 +1115,7 @@ class ConsoleApp:
             "audit_total": self.rt.db.count_audit(),
             "recent_audit": self.rt.db.list_audit(limit=6),
             "mode": self._mode_status(),
-            "resources": len(self.rt.db.find_records("tg-omni-collector", "resource", limit=1000)),
+            "resources": self.rt.db.count_records("tg-omni-collector", "resource"),
         }
 
     def api_scheduler_run(self, body: dict):
@@ -668,8 +1126,21 @@ class ConsoleApp:
     # ------------------------------------------------ 路由表
     def route(self, method: str, path: str, query: dict, body: dict) -> dict:
         if method == "GET":
+            if path == "/api/ping":
+                return self.api_ping()
             if path == "/api/bots":
                 return self.api_bots()
+            if path == "/api/allbots":
+                return self.api_allbots()
+            if path == "/api/feishu/connection":
+                return self.api_feishu_connection()
+            if path == "/api/feishu/bitable":
+                return self.api_feishu_bitable()
+            if path == "/api/feishu/test":
+                return self.api_feishu_test()
+            if path == "/api/module/switches":
+                return self.api_module_switches()
+            if path == "/api/telegram/commands":                return self.api_telegram_commands()
             if path == "/api/queue":
                 return self.api_queue(query.get("status"))
             if path == "/api/export/preview":
@@ -689,12 +1160,22 @@ class ConsoleApp:
                 return self.api_config_effective()
             if path == "/api/config/form":
                 return self.api_config_form()
+            if path == "/api/config/reveal":
+                return self.api_config_reveal(query.get("key", ""))
             if path == "/api/overview/stats":
                 return self.api_overview_stats()
             raise LookupError(path)
         if method == "POST":
             if path == "/api/message":
                 return self.api_message(body)
+            if path == "/api/allbot/message":
+                return self.api_allbot_message(body)
+            if path == "/api/allbot/route":
+                return self.api_allbot_route(body)
+            if path == "/api/module/save":
+                return self.api_module_save(body)
+            if path == "/api/module/reset":
+                return self.api_module_reset(body)
             if path == "/api/card/callback":
                 return self.api_card_callback(body)
             if path.startswith("/api/queue/"):
@@ -707,21 +1188,27 @@ class ConsoleApp:
                 return self.api_scheduler_run(body)
             if path == "/api/config/save":
                 return self.api_config_save(body)
+            if path == "/api/system/restart":
+                return self.api_system_restart()
             if path.startswith("/api/table/"):
                 parts = path.split("/")
                 if len(parts) >= 6 and parts[4] == "records":  # /api/table/<t>/records/<id> (delete)
-                    return self.api_table_delete(parts[3], int(parts[5]))
+                    return self.api_table_delete(parts[3], _path_int(parts, 5))
+                if len(parts) < 4 or not parts[3]:
+                    raise ValueError("缺少表名")
                 return self.api_table_add(parts[3], body)
             raise LookupError(path)
         if method == "PUT" and path.startswith("/api/table/"):
             parts = path.split("/")
             # /api/table/<table>/records/<id>
-            table, record_id = parts[3], int(parts[5])
-            return self.api_table_update(table, record_id, body)
+            if len(parts) < 6 or parts[4] != "records":
+                raise ValueError("请求路径应为 /api/table/<表名>/records/<记录ID>")
+            return self.api_table_update(parts[3], _path_int(parts, 5), body)
         if method == "DELETE" and path.startswith("/api/table/"):
             parts = path.split("/")
-            table, record_id = parts[3], int(parts[5])
-            return self.api_table_delete(table, record_id)
+            if len(parts) < 6 or parts[4] != "records":
+                raise ValueError("请求路径应为 /api/table/<表名>/records/<记录ID>")
+            return self.api_table_delete(parts[3], _path_int(parts, 5))
         raise LookupError(path)
 
 
@@ -742,7 +1229,12 @@ def make_handler(app: ConsoleApp):
             self.wfile.write(data)
 
         def _api_error(self, e: Exception):
-            code = 404 if isinstance(e, LookupError) else 400
+            if isinstance(e, PayloadTooLarge):
+                code = 413
+            elif isinstance(e, LookupError):
+                code = 404
+            else:
+                code = 400
             msg = str(e)
             # 通俗化：去掉异常类名前缀，只留中文说明
             m = re.match(r"^\w+(?:Error|Exception):\s*(.*)$", msg)
@@ -750,32 +1242,51 @@ def make_handler(app: ConsoleApp):
                 msg = m.group(1)
             self._send_json({"error": msg or "请求失败，请稍后再试", "detail": f"{type(e).__name__}"}, code)
 
+        def _drain_body(self, length: int) -> None:
+            """丢弃未读请求体。若不读就响应并关闭连接，客户端可能收到 RST（WinError 10053）。"""
+            remaining = min(length, MAX_DRAIN_BYTES)
+            while remaining > 0:
+                chunk = self.rfile.read(min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+
         def _read_body(self) -> dict:
-            length = int(self.headers.get("Content-Length") or 0)
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                raise ValueError("Content-Length 不合法") from None
             if length <= 0:
                 return {}
+            if length > MAX_BODY_BYTES:
+                self._drain_body(length)
+                raise PayloadTooLarge(f"请求体过大（上限 {MAX_BODY_BYTES // 1024 // 1024} MB）")
             raw = self.rfile.read(length)
             try:
-                return json.loads(raw.decode("utf-8"))
+                data = json.loads(raw.decode("utf-8"))
             except (json.JSONDecodeError, UnicodeDecodeError):
                 return {}
+            return data if isinstance(data, dict) else {}
 
         def _dispatch(self, method):
             parsed = urlparse(self.path)
             path = unquote(parsed.path)  # 浏览器会对中文路径 percent-encode
             if path.startswith("/api/"):
                 query = {k: v[0] for k, v in parse_qs(parsed.query).items()}
-                body = self._read_body() if method in ("POST", "PUT", "DELETE") else {}
                 try:
+                    body = self._read_body() if method in ("POST", "PUT", "DELETE") else {}
                     result = app.route(method, path, query, body)
                     self._send_json(result)
                 except LookupError as e:
                     self._api_error(e)
                 except (ValueError, KeyError, FileNotFoundError) as e:
                     self._api_error(e)
-                except Exception as e:  # noqa: BLE001
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                    pass  # 客户端提前断开（刷新/切页），不是服务端错误
+                except Exception:  # noqa: BLE001
                     traceback.print_exc()
-                    self._send_json({"error": f"{type(e).__name__}: {e}"}, 500)
+                    # 不把异常类名/堆栈暴露给前端，细节只留在控制台日志
+                    self._send_json({"error": "服务器内部错误，请查看控制台日志"}, 500)
                 return
             if method != "GET":
                 self._send_json({"error": "method not allowed"}, 405)
@@ -783,10 +1294,15 @@ def make_handler(app: ConsoleApp):
             self._serve_static(path)
 
         def _serve_static(self, path: str):
-            if path in ("/", "/index.html"):
+            if path in ("", "/", "/index.html"):
                 path = "/index.html"
-            file = (STATIC_DIR / path.lstrip("/")).resolve()
-            if not str(file).startswith(str(STATIC_DIR.resolve())) or not file.is_file():
+            root = STATIC_DIR.resolve()
+            try:
+                file = (root / path.lstrip("/")).resolve()
+            except (OSError, ValueError):
+                file = None
+            # is_relative_to 才能正确拒绝 "static_evil/" 这类同前缀目录
+            if file is None or not file.is_relative_to(root) or not file.is_file():
                 self.send_response(404)
                 self.send_header("Content-Type", "text/plain; charset=utf-8")
                 body = "404 Not Found".encode("utf-8")
@@ -798,30 +1314,43 @@ def make_handler(app: ConsoleApp):
             self.send_response(200)
             self.send_header("Content-Type", MIME.get(file.suffix, "application/octet-stream"))
             self.send_header("Content-Length", str(len(data)))
+            # 本地工具：改了前端文件后刷新就应生效，不要吃浏览器缓存
+            self.send_header("Cache-Control", "no-cache")
             self.end_headers()
             self.wfile.write(data)
 
+        def _safe(self, method: str):
+            try:
+                self._dispatch(method)
+            except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+                pass
+
         def do_GET(self):
-            self._dispatch("GET")
+            self._safe("GET")
 
         def do_POST(self):
-            self._dispatch("POST")
+            self._safe("POST")
 
         def do_PUT(self):
-            self._dispatch("PUT")
+            self._safe("PUT")
 
         def do_DELETE(self):
-            self._dispatch("DELETE")
+            self._safe("DELETE")
 
     return Handler
 
 
-def create_server(db_path: str | None = None, fresh: bool = False, port: int | None = None):
-    """创建 HTTP 服务器（供 start.py 与测试复用）。"""
-    app = ConsoleApp(db_path=db_path, fresh=fresh)
+def create_server(db_path: str | None = None, fresh: bool = False, port: int | None = None,
+                  env_file: str | Path | None = None):
+    """创建 HTTP 服务器（供 start.py 与测试复用）。
+
+    env_file：可指定配置读写位置；测试传临时文件，避免动到用户真实 .env。
+    """
+    app = ConsoleApp(db_path=db_path, fresh=fresh, env_file=env_file)
     port = port if port is not None else env_int("WEB_CONSOLE_PORT", 8765)
     server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app))
     app.port = server.server_address[1]
+    app.server = server  # 重启时需要先 server_close() 释放端口
     return app, server
 
 
@@ -831,7 +1360,12 @@ def main():
     parser.add_argument("--fresh", action="store_true", help="重建数据库（清空后重新灌入演示数据）")
     args = parser.parse_args()
 
-    app, server = create_server(fresh=args.fresh, port=args.port)
+    env_file = Path(ConsoleApp.ENV_FILE)
+
+    def factory(port):
+        return create_server(fresh=False, port=port, env_file=env_file)
+
+    app, server = create_server(fresh=args.fresh, port=args.port, env_file=env_file)
     url = f"http://127.0.0.1:{app.port}"
     print("=" * 56)
     print("  统一机器人套件 · 本地联调控制台（仿真模式）")
@@ -840,9 +1374,12 @@ def main():
     print("  按 Ctrl+C 停止")
     print("=" * 56)
     try:
-        server.serve_forever()
+        serve_with_restart(app, server, factory)
     except KeyboardInterrupt:
         print("\n控制台已停止。")
+    except OSError:
+        # 重启时监听 socket 被主动关闭，属预期流程
+        pass
 
 
 if __name__ == "__main__":
