@@ -1,0 +1,39 @@
+# 统一机器人套件 · 定时任务（crontab 模板）
+#
+# 安装：
+#   crontab -u botsuite deploy/crontab.example
+#   crontab -u botsuite -l          # 确认
+#
+# 原理：服务（systemd）常驻在线，cron 只负责"到点敲门"，请求 /api/scheduler/run。
+#      这样不会重复建立飞书长连接 / Telegram 长轮询。
+#
+# 时间点与 runtime_context.py 里的登记保持一致；若你改了任务时间，两处都要改。
+# 环境变量 WEB_CONSOLE_PORT 与服务一致（默认 8765）。
+
+SHELL=/bin/bash
+JOB=/opt/botsuite/deploy/run-job.sh
+LOG=/var/log/botsuite/cron.log
+
+# ---------- 微信 ----------
+30 8  * * *   $JOB wx_life_daily_digest    >> $LOG 2>&1   # 每天 08:30 生活提醒汇总
+0  9  * * *   $JOB wx_morning_brief        >> $LOG 2>&1   # 每天 09:00 早间工作简报
+0  18 * * *   $JOB wx_evening_brief        >> $LOG 2>&1   # 每天 18:00 晚间工作简报
+0  10 * * *   $JOB wx_crm_daily_reminder   >> $LOG 2>&1   # 每天 10:00 好友临期提醒
+0  20 * * 0   $JOB wx_habit_weekly         >> $LOG 2>&1   # 每周日 20:00 习惯周报
+0  21 * * *   $JOB wx_budget_daily         >> $LOG 2>&1   # 每天 21:00 预算执行检查
+0  10 * * *   $JOB wx_sub_daily            >> $LOG 2>&1   # 每天 10:00 订阅到期检查
+0  9  1 * *   $JOB wx_vehicle_monthly      >> $LOG 2>&1   # 每月 1 日 09:00 车辆/证件到期
+
+# ---------- Telegram ----------
+# 默认每 30 分钟；改了 RSS_FETCH_INTERVAL_MIN 记得同步这里
+*/30 * * * *  $JOB rss_fetch               >> $LOG 2>&1   # 抓取订阅源
+*/5  * * * *  $JOB infra_stale_check       >> $LOG 2>&1   # 心跳超龄巡检
+30 9  * * *   $JOB tg_radar_daily          >> $LOG 2>&1   # 每天 09:30 关键词雷达
+0  10 * * *   $JOB tg_release_daily        >> $LOG 2>&1   # 每天 10:00 仓库版本检查
+
+# ---------- 飞书 ----------
+0  9  * * *   $JOB domain_daily_inspect    >> $LOG 2>&1   # 每日 09:00 域名临期巡检
+0  9  * * 1   $JOB bitable_weekly_report   >> $LOG 2>&1   # 每周一 09:00 台账巡检周报
+10 9  * * 1   $JOB feishu_contract_weekly  >> $LOG 2>&1   # 每周一 09:10 合同到期巡检
+0  9  2 * *   $JOB feishu_asset_monthly    >> $LOG 2>&1   # 每月 2 日 09:00 资产盘点
+30 8  * * 1   $JOB feishu_oncall_weekly    >> $LOG 2>&1   # 每周一 08:30 本周值班

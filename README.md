@@ -8,22 +8,31 @@
 每个平台对外只有**一个机器人身份**，内部按指令自动分派到对应功能模块
 （详见第 3 节与「帮助中心」）。
 
-> **开箱即用**：仓库自带便携版 Python 3.12，核心功能（本地仿真模式）纯标准库、
-> 零第三方依赖，不需要任何真实平台 Token 或外网。只有接真实飞书通道时需额外
-> `pip install lark-oapi`，不装会自动降级并在设置页明确提示。详见下一节。
+> **生产形态是服务器长期运行**：机器人要 7×24 在线收消息、跑定时任务，部署方式见第 10 节。
+> Windows 下仓库自带便携版 Python 3.12，可零配置在本机跑起来做开发调试；
+> 核心功能纯标准库，只有接真实飞书通道时需额外 `pip install lark-oapi`（不装会自动降级并提示）。
 
 ---
 
-## 0. 快速开始（本地运行，无需服务器）
+## 0. 两种运行形态
 
-**这是一个跑在你自己电脑上的本地控制台**：只监听 `127.0.0.1`，不对外开放，
-不需要云服务器、不需要域名、不需要备案、也不需要外网。装好即用。
+这套东西的**生产形态是服务器上长期运行**——机器人要 7×24 在线收消息、跑定时任务。
+本地运行只是开发调试。先对号入座：
 
-### 0.1 前置条件
+| 形态 | 场景 | 入口 |
+|---|---|---|
+| **生产（服务器常驻）** | 接真实平台消息、定时简报/巡检、长期在线 | **[第 10 节 · 生产部署](#10-生产部署服务器长期运行)** |
+| **调试（本机临时跑）** | 改界面、试指令、看演示数据 | 本节 0.1 ~ 0.4 |
+
+> ⚠ `start.py` 启动的**同一个进程**里既有机器人（含飞书长连接、Telegram 长轮询、17 个定时任务）
+> 也有 Web 控制台。关掉窗口 = 机器人全部下线，它不是"打开页面才跑"的工具。
+> 服务器上必须用 systemd 之类托管，见第 10 节。
+
+### 0.1 本机调试：前置条件
 
 | 项 | 要求 |
 |---|---|
-| 操作系统 | Windows 10 / 11 |
+| 操作系统 | Windows 10 / 11（服务器部署走 Linux，见第 10 节） |
 | Python | **不需要自己装**，仓库自带便携版 3.12（`.runtime/python-embed/`） |
 | Node / 数据库 | 不需要，前端零依赖、数据用 SQLite |
 | 磁盘 | 约 60 MB（运行时 + 演示数据） |
@@ -39,7 +48,7 @@
 **方式 B：命令行（推荐，方便看日志）**
 
 ```bat
-cd D:\document\00_ai_workspace\bot
+cd D://document//00_ai_workspace//bot
 set PYTHONUTF8=1
 .runtime\python-embed\python.exe start.py --fresh
 ```
@@ -47,7 +56,7 @@ set PYTHONUTF8=1
 **方式 C：本机已装 Python 3.10+**
 
 ```bat
-cd D:\document\00_ai_workspace\bot
+cd D://document//00_ai_workspace//bot
 python start.py --fresh
 ```
 
@@ -63,22 +72,22 @@ python start.py --fresh
 
 | 路径 | 内容 | 能否删除 |
 |---|---|---|
-| `data/botsuite.db` | 全部业务数据：机器人记录、转发队列、两张多维表格、审计日志 | 删了就回到初始状态 |
-| `.env` | 配置项（在设置页点保存时自动写入）；首次可不存在 | 可删，删了用默认/仿真配置 |
-| `.runtime/` | 便携版 Python | 删了需重新下载运行时 |
+| `data/botsuite.db` | 全部业务数据：机器人记录、转发队列、多维表格、审计日志 | 删了就回到初始状态 |
+| `.env` | 配置项（设置页保存时自动写入）；首次可不存在 | 可删，删了用默认/仿真配置 |
+| `.runtime/` | 便携版 Python（**仅 Windows**，服务器不需要） | 删了需重新下载运行时 |
 | `apps/web-console/static/` | 前端页面，改完刷新浏览器即生效，无需构建 | — |
 
-### 0.5 什么时候才需要部署到服务器
+### 0.5 从调试切到生产
 
-**默认不需要。** 本地跑就够用，以下两种情况才考虑换地方：
+本机跑通、界面调完，就可以搬到服务器长期运行：
 
-- **想让同事或手机访问**：控制台默认只听 `127.0.0.1`，要对外需改 `WEB_CONSOLE_HOST=0.0.0.0`
-  并用反向代理加认证（详见第 4 节与第 7 节）。注意这是无登录态的本地工具，**不要直接暴露到公网**。
-- **想 7×24 挂机跑定时任务**：放到一台常开的机器或服务器上，按第 7 节配真实通道即可。
+```bash
+# 服务器上
+sudo bash deploy/install.sh
+```
 
-除此之外（本机体验、开发调试、验收演示），本地运行完全够。
-
-真要部署时怎么做，见 **[第 10 节 · 部署到服务器](#10-部署到服务器可选)**（含 SSH 隧道、组网、反向代理三种方案与安全清单）。
+手动步骤、定时任务、反向代理与安全清单见 **[第 10 节](#10-生产部署服务器长期运行)**。
+数据迁移只需拷 `data/botsuite.db` 和 `.env` 两个文件。
 
 ---
 
@@ -89,6 +98,12 @@ bot/
 ├── start.py                    # 一键启动：灌演示数据 + Web 控制台
 ├── start.bat                   # 双击启动（自动选解释器，无需命令行）
 ├── run_all_tests.py            # 全量测试运行器（330 用例）
+├── deploy/                     # 服务器部署产物（见第 10 节）
+│   ├── install.sh              # 一键安装（systemd 托管）
+│   ├── botsuite.service        # systemd 单元
+│   ├── nginx-botsuite.conf     # 反向代理 + Basic Auth 模板
+│   ├── crontab.example         # 17 条定时任务
+│   └── run-job.sh              # 触发单个任务
 ├── bootstrap.py                # sys.path 引导 + .env 加载
 ├── runtime_context.py          # 统一运行时上下文（DB/总线/30 机器人/调度器）
 ├── seed.py                     # 演示数据灌入（幂等）
@@ -929,167 +944,127 @@ python run_all_tests.py            # 330/330 通过
 
 ---
 
-## 10. 部署到服务器（可选）
+## 10. 生产部署（服务器长期运行）
 
-先说结论：**这是本地工具，90% 的情况不需要服务器。** 只有下面三种需求才值得搬：
+### 10.1 先搞清楚它在服务器上是什么形态
 
-| 需求 | 说明 |
+**`start.py` 启动的是一个"机器人运行时"，Web 控制台只是它的管理面板——两者在同一个进程里。**
+
+| 进程内包含 | 说明 |
 |---|---|
-| 多设备访问 | 想在手机 / 另一台电脑上打开，而本机不常开 |
-| 7×24 挂着跑 | 定时任务、心跳监控这类要一直在线 |
-| 接真实平台通道 | 飞书/Telegram 长连接需要一台常开机器收消息 |
+| 30 个机器人实例 | 共享 SQLite + 总线 + 调度器 |
+| 平台长连接 | 飞书 WS 长连接、Telegram 长轮询（`start()` 时建立） |
+| 定时任务注册表 | 17 个早晚简报 / 巡检 / 到期提醒 |
+| Web 控制台 | 监听 `127.0.0.1:8765`，管理界面 + REST API |
 
-### 10.1 三个方案怎么选
+所以：**进程活着 = 机器人在线；进程退出 = 长连接断开、定时任务全停。**
+这就是为什么它必须常驻一台机器，而不是"打开控制台才跑"。
 
-| 方案 | 适用场景 | 安全性 | 改动量 |
-|---|---|---|---|
-| **A. SSH 隧道** | 个人偶尔远程看一眼 | 最高（不新增任何监听） | 服务器零改动 |
-| **B. 组网（Tailscale / ZeroTier）** | 家里、小团队固定几台设备 | 高（只有网内设备可达） | 改一个环境变量 |
-| **C. 云服务器 + 反向代理** | 要给别人用、要域名和 HTTPS | 中（**必须自己加认证**） | 改环境变量 + Nginx/Caddy |
-
-**关键前提**：控制台**没有登录鉴权**，任何能打开页面的人都能操作机器人和改配置。
-所以除非你走 A 或 B（网络层已经隔离），否则**一定不能在公网裸奔**。
-
-### 10.2 方案 A：SSH 隧道（最推荐先试）
-
-服务器上什么都不用改，服务照旧监听 `127.0.0.1`，通过 SSH 把它"拉"到本地：
+### 10.2 一键部署（Debian / Ubuntu）
 
 ```bash
-# 在你自己的电脑上执行（server 换成你的服务器地址）
-ssh -L 8765:127.0.0.1:8765 user@server
+# 在服务器上的仓库根目录执行
+sudo bash deploy/install.sh
 ```
 
-保持这个 SSH 连接不断，然后本地浏览器打开 <http://127.0.0.1:8765>。
-断开 SSH 即失效，外网完全看不到这个端口。
+脚本按顺序完成：系统依赖（python3 / venv / nginx / htpasswd）→ 创建 `botsuite` 运行用户 →
+代码同步到 `/opt/botsuite` → 建 venv 并装 `requirements.txt`（含 `lark-oapi`）→
+生成 `.env`（随机主密钥、仅回环监听）→ 安装并启动 systemd 服务。
 
-### 10.3 方案 B：组网访问
+可用环境变量覆盖：`INSTALL_DIR` / `SERVICE_USER` / `WEB_CONSOLE_PORT`。
 
-服务器和你的设备都加入同一个虚拟局域网（Tailscale 最省事），然后把控制台绑到虚拟网卡：
+部署产物都在 `deploy/` 下，可单独取用：
+
+| 文件 | 用途 |
+|---|---|
+| `deploy/install.sh` | 一键安装（上面这条） |
+| `deploy/botsuite.service` | systemd 单元：开机自启、异常自动拉起、`TZ=Asia/Shanghai`、`KillSignal=SIGINT` 优雅关库 |
+| `deploy/nginx-botsuite.conf` | 反向代理模板（含 Basic Auth、关闭缓冲以适配长轮询） |
+| `deploy/crontab.example` | 17 条定时任务 |
+| `deploy/run-job.sh` | 触发单个任务的小工具（cron 调用它） |
+
+Linux 上**不要**使用仓库里的 `.runtime/`（那是 Windows 便携版），install.sh 会自动用系统 Python 建 venv。
+
+### 10.3 装完之后还要做的 4 件事
+
+**① 反向代理 + 密码**（控制台没有登录鉴权，这是唯一防线）
 
 ```bash
-# 服务器上的 .env
-WEB_CONSOLE_HOST=0.0.0.0        # 或直接填 tailscale 分配的 100.x.x.x
-```
-
-之后用 `http://<服务器虚拟IP>:8765` 访问，只有加入同一网络的设备能连。启动时控制台会打印
-`⚠ 已监听 0.0.0.0：控制台没有登录鉴权，请勿直接暴露公网`，这是提醒，不是错误。
-
-### 10.4 方案 C：云服务器 + 反向代理
-
-以 Ubuntu 22.04 / 24.04 为例。
-
-**① 拉代码**（`data/`、`.env` 在 .gitignore 里，需单独拷贝）
-
-```bash
-sudo mkdir -p /opt/botsuite && sudo chown $USER /opt/botsuite
-git clone https://github.com/<你的账号>/bots.git /opt/botsuite
-cd /opt/botsuite
-```
-
-**② 准备 Python**：Linux 上**不要**用仓库里的 `.runtime/`（那是 Windows 便携版），
-直接装系统 Python 3.10+：
-
-```bash
-python3 --version          # 需 ≥ 3.10
-python3 -c "import sqlite3; print(sqlite3.sqlite_version)"   # 需支持 FTS5
-pip3 install -r requirements.txt   # 仅在接真实飞书通道时需要
-```
-
-**③ 配置**：`.env` 里让服务只监听回环，由反向代理对外
-
-```ini
-WEB_CONSOLE_HOST=127.0.0.1
-WEB_CONSOLE_PORT=8765
-```
-
-**④ 用 systemd 托管**（避免 SSH 断开就停）：`/etc/systemd/system/botsuite.service`
-
-```ini
-[Unit]
-Description=Bot Suite Console
-After=network.target
-
-[Service]
-Type=simple
-User=botuser
-WorkingDirectory=/opt/botsuite
-Environment=PYTHONUTF8=1
-ExecStart=/usr/bin/python3 /opt/botsuite/start.py
-Restart=always
-RestartSec=3
-KillSignal=SIGINT
-
-[Install]
-WantedBy=multi-user.target
-```
-
-```bash
-sudo systemctl daemon-reload && sudo systemctl enable --now botsuite
-sudo systemctl status botsuite
-```
-
-`KillSignal=SIGINT` 很重要：`start.py` 靠捕获中断来优雅关闭 SQLite 连接。
-
-**⑤ 反向代理 + 密码**（Nginx）
-
-```bash
-sudo apt install nginx apache2-utils
-sudo htpasswd -c /etc/nginx/.htpasswd admin    # 设置访问密码
-```
-
-`/etc/nginx/sites-available/botsuite`：
-
-```nginx
-server {
-    listen 80;
-    server_name bot.example.com;
-
-    auth_basic "Bot Console";
-    auth_basic_user_file /etc/nginx/.htpasswd;
-
-    location / {
-        proxy_pass http://127.0.0.1:8765;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_buffering off;          # 长轮询/流式响应不被缓冲
-        proxy_read_timeout 300s;
-    }
-}
-```
-
-```bash
-sudo ln -s /etc/nginx/sites-available/botsuite /etc/nginx/sites-enabled/
+sudo cp /opt/botsuite/deploy/nginx-botsuite.conf /etc/nginx/sites-available/botsuite
+sudo sed -i 's/__DOMAIN__/你的域名/g' /etc/nginx/sites-available/botsuite
+sudo htpasswd -c /etc/nginx/.htpasswd admin
+sudo ln -sf /etc/nginx/sites-available/botsuite /etc/nginx/sites-enabled/botsuite
 sudo nginx -t && sudo systemctl reload nginx
-sudo certbot --nginx -d bot.example.com        # 上 HTTPS（强烈建议）
 ```
 
-**⑥ 防火墙**：只放行 80/443，8765 不对公网开放
+**② HTTPS**
 
 ```bash
-sudo ufw allow 80,443/tcp && sudo ufw enable
+sudo apt install -y certbot python3-certbot-nginx
+sudo certbot --nginx -d 你的域名
 ```
 
-### 10.5 安全清单（部署前逐条对照）
+**③ 定时任务**（见 10.4，不配的话早晚简报和巡检都不会跑）
 
-- [ ] 控制台**没有登录态**，公网入口必须套 Basic Auth 或 OAuth 网关
-- [ ] 全站 HTTPS，否则密码和业务数据明文过网
-- [ ] 8765 端口不要对公网开放（只让反代访问 `127.0.0.1`）
-- [ ] 用非 root 用户运行（上面 unit 里的 `botuser`）
-- [ ] `.env` 权限收紧：`chmod 600 .env`（里面可能有平台密钥）
-- [ ] `data/botsuite.db` 定期备份（SQLite 单文件，直接 `cp` 即可，建议加 cron）
-- [ ] 不要把 `.runtime/` 一起传（Windows 专用，白占 60MB）
+**④ 平台凭证**
 
-### 10.6 数据迁移
+浏览器打开控制台 → 设置 → 分别填写飞书 / Telegram / 微信凭证 → 保存 → 点「重启服务」。
+重启会让长连接按新凭证重连。
 
-从本地搬到服务器（或反向迁移），只需要两个东西：
+### 10.4 定时任务必须由 cron 触发
+
+`Scheduler` 是一个**被动注册表**：它登记了 17 个任务和触发函数，但**不会自己看表**。
+生产环境由系统 cron 到点调用 `/api/scheduler/run`，由常驻进程执行——这样不会重复建立平台长连接。
 
 ```bash
-scp data/botsuite.db  user@server:/opt/botsuite/data/
-scp .env              user@server:/opt/botsuite/.env
+sudo crontab -u botsuite /opt/botsuite/deploy/crontab.example
+sudo crontab -u botsuite -l        # 确认写入
 ```
 
-`data/botsuite.db-wal` / `-shm` 是 SQLite 的临时文件，**停服后再拷主库**即可，
-或连它们一起拷也不会出错。
+时间点与 `runtime_context.py` 里的登记保持一致，改了一处记得同步另一处。
+
+**验证链路是否通**：
+
+```bash
+sudo -u botsuite /opt/botsuite/deploy/run-job.sh list              # 列出 17 个任务
+sudo -u botsuite /opt/botsuite/deploy/run-job.sh infra_stale_check # 手动触发一个
+```
+
+正常会打印任务输出（例如心跳超龄告警）。若报连接失败，说明服务没起来。
+
+### 10.5 日常运维
+
+```bash
+sudo systemctl status botsuite      # 状态
+sudo systemctl restart botsuite     # 重启（会重连长连接）
+sudo journalctl -u botsuite -f      # 实时日志
+tail -f /var/log/botsuite/console.log
+
+# 备份（SQLite 单文件，直接拷即可）
+sudo -u botsuite sqlite3 /opt/botsuite/data/botsuite.db ".backup '/backup/botsuite-$(date +%F).db'"
+```
+
+升级：`git pull` → 重新 `sudo bash deploy/install.sh`（会保留 `.env` 和 `data/`）→ 自动重启。
+
+健康检查：`curl -fsS http://127.0.0.1:8765/api/ping`，可挂到你的监控里。
+
+### 10.6 安全清单
+
+- [ ] 公网入口必须套 Basic Auth / OAuth 网关（控制台**无登录态**）
+- [ ] 全站 HTTPS，否则密码与业务数据明文过网
+- [ ] `8765` 不对公网开放，只让反代访问 `127.0.0.1`
+- [ ] 非 root 运行（`botsuite` 用户）
+- [ ] `.env` 权限 `600`（内含平台密钥与加密主密钥）
+- [ ] `data/botsuite.db` 定期备份，建议加 cron
+- [ ] 不要把 `.runtime/` 传到服务器（Windows 专用，白占 60MB）
+
+### 10.7 不想开公网时的临时远程查看
+
+保持服务只听 `127.0.0.1`，用 SSH 隧道把端口"拉"到本地：
+
+```bash
+ssh -L 8765:127.0.0.1:8765 user@服务器
+# 然后本地浏览器打开 http://127.0.0.1:8765
+```
+
+断开 SSH 即失效，外网看不到任何新增端口。适合个人临时排障；长期对外服务请走 10.3 的反代方案。

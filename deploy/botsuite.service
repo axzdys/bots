@@ -1,0 +1,35 @@
+[Unit]
+Description=Bot Suite - 30 bots runtime + web console
+Documentation=https://github.com/axzdys/bots
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=botsuite
+Group=botsuite
+WorkingDirectory=/opt/botsuite
+
+# 定时任务按本地时间触发，务必设置正确时区
+Environment=TZ=Asia/Shanghai
+Environment=PYTHONUTF8=1
+
+ExecStart=/opt/botsuite/.venv/bin/python /opt/botsuite/start.py
+
+# 机器人要 7x24 在线：异常退出自动拉起
+Restart=always
+RestartSec=5
+
+# start.py 捕获 SIGINT 做优雅关闭（关闭 SQLite 连接、断开长连接）
+KillSignal=SIGINT
+TimeoutStopSec=20
+
+StandardOutput=append:/var/log/botsuite/console.log
+StandardError=append:/var/log/botsuite/console.err.log
+
+# 基本加固
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

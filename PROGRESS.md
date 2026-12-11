@@ -616,3 +616,15 @@
 - [x] 设置页「监听地址」说明补全风险提示与部署建议；`.env.example` 同步注释
 - [x] README 新增**第 10 节 部署到服务器（可选）**：需求判断 → 三方案对比（SSH 隧道 / Tailscale 组网 / 云服务器反代）→ systemd unit（`KillSignal=SIGINT` 保证优雅关库）→ Nginx 反代 + Basic Auth + HTTPS → 防火墙 → 7 条安全清单 → 数据迁移
 - [x] 实测：`WEB_CONSOLE_HOST=0.0.0.0 start.py --port 8899` 启动日志正确输出 `http://127.0.0.1:8899` 与暴露告警；全量测试仍 328/330（2 项为缺 `lark-oapi` 的既有环境问题）
+
+## 15. 纠正定位：生产形态 = 服务器常驻 + 部署产物 ✅
+- [x] **定位纠错**：此前 README 把"本地控制台"当成主场景（第 10 节标为"可选"），但 `start.py` 启动的同一进程内含 30 个机器人、飞书 WS 长连接、Telegram 长轮询、17 个定时任务——**进程退出即全部下线**，生产必须常驻服务器。README 第 0 节改为「两种运行形态」，第 10 节重写为「生产部署（服务器长期运行）」
+- [x] **新增 `deploy/` 部署产物**：
+  - `install.sh`：Debian/Ubuntu 一键部署（依赖 → 运行用户 → 代码同步 → venv + requirements → 生成 .env（随机主密钥、仅回环）→ systemd 启停 → 健康检查 → 打印后续清单）
+  - `botsuite.service`：开机自启、`Restart=always`、`TZ=Asia/Shanghai`（定时任务按本地时间）、`KillSignal=SIGINT`（优雅关 SQLite）、日志分流
+  - `nginx-botsuite.conf`：反代 + Basic Auth + 关闭缓冲（适配长轮询）
+  - `crontab.example`：17 条定时任务，与 `runtime_context.py` 登记一一对应
+  - `run-job.sh`：cron 调用入口，走 HTTP API 触发常驻进程执行（避免重复建长连接）
+- [x] **发现并说明定时任务机制**：`Scheduler` 只是被动注册表（`register` 存 fn，无时间表达式、不会自己 tick），生产必须靠 cron 调 `/api/scheduler/run`。此前文档从未提及，等于"部署了但简报/巡检不会跑"
+- [x] 实测：`run-job.sh list` 正确列出 17 个任务；`run-job.sh infra_stale_check` 经 HTTP 触发并返回 3 条心跳告警；`bash -n` 语法校验通过；两个脚本保持 LF 换行
+- [x] `.runtime/`（Windows 便携版）在 Linux 部署时被 install.sh 排除

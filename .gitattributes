@@ -1,0 +1,18 @@
+# 统一换行策略
+# 仓库内一律存 LF；Windows 工作区（core.autocrlf=true）检出时可转 CRLF，
+# 但下面这些文件必须在任何平台上都保持 LF，否则拿到 Linux 上会坏：
+#   - .sh        CRLF 会让 shebang 变成 `/usr/bin/env bash\r`，报 bad interpreter
+#   - .service   systemd 解析 CRLF 会出错
+#   - .conf      nginx 同理
+* text=auto
+
+*.sh            text eol=lf
+*.service       text eol=lf
+*.conf          text eol=lf
+crontab.example text eol=lf
+
+# 二进制，不做任何转换
+*.png  binary
+*.jpg  binary
+*.ico  binary
+*.db   binary
