@@ -60,7 +60,8 @@ CONFIG_SCHEMA = [
              "example": "8765"},
             {"key": "WEB_CONSOLE_HOST", "label": "监听地址", "type": "text", "advanced": True,
              "restart": True,
-             "desc": "127.0.0.1 表示只有本机能访问，更安全。",
+             "desc": "127.0.0.1 = 只有本机能访问（最安全）；填 0.0.0.0 可供服务器/内网访问，"
+                     "但控制台没有登录鉴权，必须配合反向代理加密码，不要直接暴露公网。",
              "example": "127.0.0.1"},
         ],
     },
@@ -354,7 +355,9 @@ def serve_with_restart(app, server, factory):
         bootstrap.load_env(env_path)
         current = factory(cur_app.port)
         new_app, _ = current
-        print(f"[重启] 配置已重新加载，服务地址 http://127.0.0.1:{new_app.port}", flush=True)
+        print(f"[重启] 配置已重新加载，服务地址 {access_url(new_app)}", flush=True)
+        if is_exposed(new_app):
+            print(f"[重启] 注意：当前监听 {new_app.host}，控制台无登录态，请勿直接暴露公网", flush=True)
 
 
 def _path_int(parts: list[str], idx: int, name: str = "记录 ID") -> int:
@@ -1421,16 +1424,37 @@ def make_handler(app: ConsoleApp):
     return Handler
 
 
+def access_url(app) -> str:
+    """对外展示的访问地址。
+
+    绑 0.0.0.0 / :: 时显示 127.0.0.1——让用户拿着这个地址就能打开，
+    否则会误以为要去访问 0.0.0.0。
+    """
+    host = getattr(app, "host", "127.0.0.1") or "127.0.0.1"
+    shown = "127.0.0.1" if host in ("0.0.0.0", "::", "") else host
+    return f"http://{shown}:{app.port}"
+
+
+def is_exposed(app) -> bool:
+    """是否监听在回环之外（0.0.0.0 / 具体网卡地址）。"""
+    host = getattr(app, "host", "127.0.0.1")
+    return host not in ("127.0.0.1", "localhost", "::1")
+
+
 def create_server(db_path: str | None = None, fresh: bool = False, port: int | None = None,
                   env_file: str | Path | None = None):
     """创建 HTTP 服务器（供 start.py 与测试复用）。
 
     env_file：可指定配置读写位置；测试传临时文件，避免动到用户真实 .env。
+    WEB_CONSOLE_HOST 决定绑定地址：默认 127.0.0.1（仅本机），
+    部署到服务器/内网访问时改成 0.0.0.0（务必配合反向代理与认证）。
     """
     app = ConsoleApp(db_path=db_path, fresh=fresh, env_file=env_file)
     port = port if port is not None else env_int("WEB_CONSOLE_PORT", 8765)
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(app))
+    host = (env_str("WEB_CONSOLE_HOST", "127.0.0.1") or "127.0.0.1").strip() or "127.0.0.1"
+    server = ThreadingHTTPServer((host, port), make_handler(app))
     app.port = server.server_address[1]
+    app.host = host
     app.server = server  # 重启时需要先 server_close() 释放端口
     return app, server
 
@@ -1447,10 +1471,12 @@ def main():
         return create_server(fresh=False, port=port, env_file=env_file)
 
     app, server = create_server(fresh=args.fresh, port=args.port, env_file=env_file)
-    url = f"http://127.0.0.1:{app.port}"
+    url = access_url(app)
     print("=" * 56)
     print("  统一机器人套件 · 本地联调控制台（仿真模式）")
     print(f"  地址：{url}")
+    if is_exposed(app):
+        print(f"  ⚠ 已监听 {app.host}：控制台没有登录鉴权，请勿直接暴露公网")
     print(f"  数据库：{app.rt.db.path}")
     print("  按 Ctrl+C 停止")
     print("=" * 56)

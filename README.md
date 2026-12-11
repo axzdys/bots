@@ -78,6 +78,8 @@ python start.py --fresh
 
 除此之外（本机体验、开发调试、验收演示），本地运行完全够。
 
+真要部署时怎么做，见 **[第 10 节 · 部署到服务器](#10-部署到服务器可选)**（含 SSH 隧道、组网、反向代理三种方案与安全清单）。
+
 ---
 
 ## 1. 目录结构
@@ -924,3 +926,170 @@ python run_all_tests.py            # 330/330 通过
   一致，生产可直接替换为 `cryptography` 库实现。
 - **端口被占用？** `python start.py --port 9000`。
 - **重置演示数据？** `python start.py --fresh`。
+
+---
+
+## 10. 部署到服务器（可选）
+
+先说结论：**这是本地工具，90% 的情况不需要服务器。** 只有下面三种需求才值得搬：
+
+| 需求 | 说明 |
+|---|---|
+| 多设备访问 | 想在手机 / 另一台电脑上打开，而本机不常开 |
+| 7×24 挂着跑 | 定时任务、心跳监控这类要一直在线 |
+| 接真实平台通道 | 飞书/Telegram 长连接需要一台常开机器收消息 |
+
+### 10.1 三个方案怎么选
+
+| 方案 | 适用场景 | 安全性 | 改动量 |
+|---|---|---|---|
+| **A. SSH 隧道** | 个人偶尔远程看一眼 | 最高（不新增任何监听） | 服务器零改动 |
+| **B. 组网（Tailscale / ZeroTier）** | 家里、小团队固定几台设备 | 高（只有网内设备可达） | 改一个环境变量 |
+| **C. 云服务器 + 反向代理** | 要给别人用、要域名和 HTTPS | 中（**必须自己加认证**） | 改环境变量 + Nginx/Caddy |
+
+**关键前提**：控制台**没有登录鉴权**，任何能打开页面的人都能操作机器人和改配置。
+所以除非你走 A 或 B（网络层已经隔离），否则**一定不能在公网裸奔**。
+
+### 10.2 方案 A：SSH 隧道（最推荐先试）
+
+服务器上什么都不用改，服务照旧监听 `127.0.0.1`，通过 SSH 把它"拉"到本地：
+
+```bash
+# 在你自己的电脑上执行（server 换成你的服务器地址）
+ssh -L 8765:127.0.0.1:8765 user@server
+```
+
+保持这个 SSH 连接不断，然后本地浏览器打开 <http://127.0.0.1:8765>。
+断开 SSH 即失效，外网完全看不到这个端口。
+
+### 10.3 方案 B：组网访问
+
+服务器和你的设备都加入同一个虚拟局域网（Tailscale 最省事），然后把控制台绑到虚拟网卡：
+
+```bash
+# 服务器上的 .env
+WEB_CONSOLE_HOST=0.0.0.0        # 或直接填 tailscale 分配的 100.x.x.x
+```
+
+之后用 `http://<服务器虚拟IP>:8765` 访问，只有加入同一网络的设备能连。启动时控制台会打印
+`⚠ 已监听 0.0.0.0：控制台没有登录鉴权，请勿直接暴露公网`，这是提醒，不是错误。
+
+### 10.4 方案 C：云服务器 + 反向代理
+
+以 Ubuntu 22.04 / 24.04 为例。
+
+**① 拉代码**（`data/`、`.env` 在 .gitignore 里，需单独拷贝）
+
+```bash
+sudo mkdir -p /opt/botsuite && sudo chown $USER /opt/botsuite
+git clone https://github.com/<你的账号>/bots.git /opt/botsuite
+cd /opt/botsuite
+```
+
+**② 准备 Python**：Linux 上**不要**用仓库里的 `.runtime/`（那是 Windows 便携版），
+直接装系统 Python 3.10+：
+
+```bash
+python3 --version          # 需 ≥ 3.10
+python3 -c "import sqlite3; print(sqlite3.sqlite_version)"   # 需支持 FTS5
+pip3 install -r requirements.txt   # 仅在接真实飞书通道时需要
+```
+
+**③ 配置**：`.env` 里让服务只监听回环，由反向代理对外
+
+```ini
+WEB_CONSOLE_HOST=127.0.0.1
+WEB_CONSOLE_PORT=8765
+```
+
+**④ 用 systemd 托管**（避免 SSH 断开就停）：`/etc/systemd/system/botsuite.service`
+
+```ini
+[Unit]
+Description=Bot Suite Console
+After=network.target
+
+[Service]
+Type=simple
+User=botuser
+WorkingDirectory=/opt/botsuite
+Environment=PYTHONUTF8=1
+ExecStart=/usr/bin/python3 /opt/botsuite/start.py
+Restart=always
+RestartSec=3
+KillSignal=SIGINT
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```bash
+sudo systemctl daemon-reload && sudo systemctl enable --now botsuite
+sudo systemctl status botsuite
+```
+
+`KillSignal=SIGINT` 很重要：`start.py` 靠捕获中断来优雅关闭 SQLite 连接。
+
+**⑤ 反向代理 + 密码**（Nginx）
+
+```bash
+sudo apt install nginx apache2-utils
+sudo htpasswd -c /etc/nginx/.htpasswd admin    # 设置访问密码
+```
+
+`/etc/nginx/sites-available/botsuite`：
+
+```nginx
+server {
+    listen 80;
+    server_name bot.example.com;
+
+    auth_basic "Bot Console";
+    auth_basic_user_file /etc/nginx/.htpasswd;
+
+    location / {
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;          # 长轮询/流式响应不被缓冲
+        proxy_read_timeout 300s;
+    }
+}
+```
+
+```bash
+sudo ln -s /etc/nginx/sites-available/botsuite /etc/nginx/sites-enabled/
+sudo nginx -t && sudo systemctl reload nginx
+sudo certbot --nginx -d bot.example.com        # 上 HTTPS（强烈建议）
+```
+
+**⑥ 防火墙**：只放行 80/443，8765 不对公网开放
+
+```bash
+sudo ufw allow 80,443/tcp && sudo ufw enable
+```
+
+### 10.5 安全清单（部署前逐条对照）
+
+- [ ] 控制台**没有登录态**，公网入口必须套 Basic Auth 或 OAuth 网关
+- [ ] 全站 HTTPS，否则密码和业务数据明文过网
+- [ ] 8765 端口不要对公网开放（只让反代访问 `127.0.0.1`）
+- [ ] 用非 root 用户运行（上面 unit 里的 `botuser`）
+- [ ] `.env` 权限收紧：`chmod 600 .env`（里面可能有平台密钥）
+- [ ] `data/botsuite.db` 定期备份（SQLite 单文件，直接 `cp` 即可，建议加 cron）
+- [ ] 不要把 `.runtime/` 一起传（Windows 专用，白占 60MB）
+
+### 10.6 数据迁移
+
+从本地搬到服务器（或反向迁移），只需要两个东西：
+
+```bash
+scp data/botsuite.db  user@server:/opt/botsuite/data/
+scp .env              user@server:/opt/botsuite/.env
+```
+
+`data/botsuite.db-wal` / `-shm` 是 SQLite 的临时文件，**停服后再拷主库**即可，
+或连它们一起拷也不会出错。

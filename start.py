@@ -18,6 +18,8 @@ from console_loader import load_console_server_module  # noqa: E402
 _console = load_console_server_module()
 create_server = _console.create_server
 serve_with_restart = _console.serve_with_restart
+access_url = _console.access_url
+is_exposed = _console.is_exposed
 
 
 def _check_optional_deps():
@@ -60,11 +62,13 @@ def main():
         return create_server(db_path=args.db, fresh=False, port=port, env_file=env_file)
 
     app, server = create_server(db_path=args.db, fresh=args.fresh, port=args.port, env_file=env_file)
-    url = f"http://127.0.0.1:{app.port}"
+    url = access_url(app)
     bots = ", ".join(sorted(app.rt.bots.keys()))
     print("=" * 60)
     print("  统一机器人套件（微信 / Telegram / 飞书）— 仿真模式")
     print(f"  Web 控制台 : {url}")
+    if is_exposed(app):
+        print(f"  ⚠ 已监听 {app.host}：控制台没有登录鉴权，请勿直接暴露公网")
     print(f"  数据库     : {app.rt.db.path}")
     print(f"  机器人({len(app.rt.bots)}): {bots}")
     print("  按 Ctrl+C 停止")
