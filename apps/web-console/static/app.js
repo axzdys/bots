@@ -95,15 +95,8 @@ const MODULES = { items: [], status: [] };
 
 function loadUiPrefs() {
   try {
-    const c = JSON.parse(localStorage.getItem("bs-collapsed") || "{}");
-    if (c && typeof c === "object") STATE.collapsed = c;
-  } catch (e) { /* 忽略 */ }
-  try {
     STATE.fxHidden = localStorage.getItem("fx_hidden") === "1";
   } catch (e) { /* 忽略 */ }
-}
-function saveUiPrefs() {
-  try { localStorage.setItem("bs-collapsed", JSON.stringify(STATE.collapsed)); } catch (e) { /* 忽略 */ }
 }
 
 const PLATFORM_META = {
@@ -318,7 +311,13 @@ function renderRoute() {
   stopQueueTimer();
   closeSidebar();
   MAIN().classList.remove("no-scroll");
-  setActiveSide(routeKey(r));
+
+  const key = routeKey(r);
+  STATE.activeKey = key;
+  // 只展开当前项所在分组；有变化时重绘侧栏
+  if (syncSidebarGroups(key)) renderSidebar();
+  setActiveSide(key);
+
   if (r.name === "bot") {
     const bot = STATE.bots.find((b) => b.bot_id === r.id);
     if (bot) return showBot(bot);
@@ -356,6 +355,37 @@ const NAV_ITEMS = [
   { key: "config", icon: "settings", name: "设置", path: "config" },
 ];
 
+/* 当前项属于哪个侧栏分组 */
+function groupOfKey(key) {
+  if (!key) return "console";
+  const bot = STATE.bots.find((b) => b.bot_id === key);
+  if (bot) return bot.platform;
+  if (NAV_ITEMS.some((it) => it.key === key)) return "console";
+  return "console";
+}
+
+/* 进页面时只展开当前项所在分组，其余收起；搜索态由 renderSidebar 强制展开 */
+function syncSidebarGroups(activeKey) {
+  const gid = groupOfKey(activeKey);
+  const next = {};
+  ["console"].concat(Object.keys(PLATFORM_META)).forEach((id) => { next[id] = (id !== gid); });
+
+  const keys = Object.keys(next);
+  const same = keys.length === Object.keys(STATE.collapsed).length &&
+    keys.every((k) => !!STATE.collapsed[k] === next[k]);
+  if (same) return false;
+
+  STATE.collapsed = next;
+  return true;
+}
+
+/* 搜索时把所有分组临时展开（清空搜索后由 syncSidebarGroups 恢复单组） */
+function expandAllGroups() {
+  const next = {};
+  ["console"].concat(Object.keys(PLATFORM_META)).forEach((id) => { next[id] = false; });
+  STATE.collapsed = next;
+}
+
 function buildGroup(opts) {
   const { id, label, items, count } = opts;
   const collapsed = !!STATE.collapsed[id];
@@ -369,7 +399,6 @@ function buildGroup(opts) {
     (count !== undefined ? '<span class="sb-count">' + count + "</span>" : "");
   head.addEventListener("click", () => {
     STATE.collapsed[id] = !STATE.collapsed[id];
-    saveUiPrefs();
     renderSidebar();
   });
   g.appendChild(head);
@@ -461,6 +490,9 @@ function initSidebar() {
   input.addEventListener("input", () => {
     STATE.searchQuery = input.value;
     cursor = -1;
+    // 搜索时展开所有分组；清空后回到「只展开当前分组」
+    if (STATE.searchQuery.trim()) expandAllGroups();
+    else syncSidebarGroups(STATE.activeKey);
     renderSidebar();
   });
 
@@ -479,12 +511,14 @@ function initSidebar() {
       if (target) target.click();
       input.value = "";
       STATE.searchQuery = "";
+      syncSidebarGroups(STATE.activeKey);
       renderSidebar();
       input.blur();
       cursor = -1;
     } else if (ev.key === "Escape") {
       input.value = "";
       STATE.searchQuery = "";
+      syncSidebarGroups(STATE.activeKey);
       renderSidebar();
       input.blur();
       cursor = -1;
@@ -2409,9 +2443,8 @@ async function init() {
     STATE.generation = p.generation || 0;
   } catch (e) { /* 老版本后端没有 /api/ping */ }
 
-  renderSidebar();
   initSchedulerMenu();
-  renderRoute();
+  renderRoute();  // 侧栏首次渲染由路由里的分组同步逻辑触发
   window.addEventListener("hashchange", renderRoute);
 }
 
