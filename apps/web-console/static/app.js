@@ -936,7 +936,7 @@ async function refreshOverview() {
         '<div class="bc-main"><div class="bc-name"></div><div class="bc-id"></div></div>' +
         '<div class="bc-status ' + (on ? "on" : "off") + '"><span class="st-dot"></span>' + (on ? "运行中" : "待配置") + "</div></div>" +
         '<div class="bc-desc"></div>' +
-        '<div class="bc-foot"><button class="btn btn-primary btn-sm">开始体验</button>' +
+        '<div class="bc-foot"><button class="btn btn-primary btn-sm">开始体验' + icon("arrow-right") + '</button>' +
         '<button class="btn btn-sm btn-ghost btn-icon" title="配置这个机器人">' + icon("settings") + "</button></div>" +
         "</div>"
       );
@@ -1626,7 +1626,7 @@ async function loadTable(name, q) {
         td.innerHTML = '<span class="cell-mono cell-dim">' + esc((v === null || v === undefined || v === "") ? "-" : String(v)) + "</span>";
       } else {
         const str = (v === null || v === undefined || v === "") ? "-" : String(v);
-        if (k === "登录地址" || k === "备注") {
+        if (k === "登录地址" || k === "备注" || k === "用途与备注") {
           td.innerHTML = '<span class="cell-trunc" title="' + esc(str) + '">' + esc(str) + "</span>";
         } else {
           td.textContent = str;
@@ -1634,7 +1634,6 @@ async function loadTable(name, q) {
         if (["到期日期", "最后巡检时间", "DNS托管", "注册商", "域名", "平台/服务名称", "分类标签", "自动续费", "2FA/验证方式"].indexOf(k) >= 0) {
           td.className = "cell-nowrap";
         }
-        if (k === "用途与备注") td.style.minWidth = "118px";
       }
       tr.appendChild(td);
     });
@@ -1981,13 +1980,29 @@ async function renderFeishuDiag() {
   } catch (e) { return; }
 
   const lvl = info.level || "warn";
-  const box = h('<div class="fs-diag"><div class="fs-diag-head">' +
+  const lvlText = lvl === "ok" ? "已连接" : lvl === "error" ? "异常" : "待配置";
+  const lvlCls = lvl === "ok" ? "ok" : lvl === "error" ? "err" : "warn";
+
+  // 默认收起成一行摘要，避免诊断信息把设置首页撑满
+  const box = h('<div class="fs-diag collapsed">' +
+    '<div class="fs-diag-head">' +
     icon(lvl === "ok" ? "check-circle" : lvl === "error" ? "alert" : "info") +
     "<span>飞书连接状态</span>" +
-    '<button class="btn btn-sm btn-ghost" id="fs-test">测试连接</button></div>' +
+    '<span class="fs-state ' + lvlCls + '">' + lvlText + "</span>" +
+    '<span class="spacer"></span>' +
+    '<button class="btn btn-sm btn-ghost" id="fs-test">测试连接</button>' +
+    '<span class="fs-chev">' + icon("chevron-down") + "</span>" +
+    "</div>" +
+    '<div class="fs-diag-body">' +
     '<div class="fs-diag-text"></div>' +
-    '<div class="fs-diag-rows"></div></div>');
+    '<div class="fs-diag-rows"></div>' +
+    "</div></div>");
   $(".fs-diag-text", box).textContent = info.text || "";
+
+  $(".fs-diag-head", box).addEventListener("click", (ev) => {
+    if (ev.target.closest("#fs-test")) return;
+    box.classList.toggle("collapsed");
+  });
 
   const rows = [];
   rows.push(["接入方式", info.mode === "openapi" ? "真实接入（openapi）" : "本地模拟"]);
@@ -2032,7 +2047,7 @@ async function renderFeishuDiag() {
       a.href = bt.apply_url;
       body.appendChild(a);
     }
-    box.appendChild(sec);
+    $(".fs-diag-body", box).appendChild(sec);
   } catch (e) { /* 忽略 */ }
 
   $("#fs-test", box).addEventListener("click", (ev) => withBusy(ev.currentTarget, async () => {
