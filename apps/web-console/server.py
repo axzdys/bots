@@ -1450,8 +1450,12 @@ def create_server(db_path: str | None = None, fresh: bool = False, port: int | N
     部署到服务器/内网访问时改成 0.0.0.0（务必配合反向代理与认证）。
     """
     app = ConsoleApp(db_path=db_path, fresh=fresh, env_file=env_file)
-    port = port if port is not None else env_int("WEB_CONSOLE_PORT", 8765)
-    host = (env_str("WEB_CONSOLE_HOST", "127.0.0.1") or "127.0.0.1").strip() or "127.0.0.1"
+    # 兼容托管平台（KataBump / Railway / Render 等）注入的 PORT 约定
+    platform_port = env_int("PORT", 0)
+    port = port if port is not None else env_int("WEB_CONSOLE_PORT", platform_port or 8765)
+    # 未显式指定监听地址时：有 PORT（说明跑在托管平台）就绑 0.0.0.0，否则仅回环
+    host_default = "0.0.0.0" if platform_port else "127.0.0.1"
+    host = (env_str("WEB_CONSOLE_HOST", "") or host_default).strip() or host_default
     server = ThreadingHTTPServer((host, port), make_handler(app))
     app.port = server.server_address[1]
     app.host = host
